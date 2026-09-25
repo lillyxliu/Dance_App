@@ -1,3 +1,0 @@
-C:/Users/lilly/ClionProjects_DSA/Dance_App/build/CMakeFiles/Dance_App.dir
-C:/Users/lilly/ClionProjects_DSA/Dance_App/build/CMakeFiles/edit_cache.dir
-C:/Users/lilly/ClionProjects_DSA/Dance_App/build/CMakeFiles/rebuild_cache.dir

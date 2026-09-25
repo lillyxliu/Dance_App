@@ -1,0 +1,34 @@
+{
+    "version": 6,
+    "configurePresets": [
+        {
+            "name": "ucrt64-debug",
+            "displayName": "MSYS2 UCRT64 GCC (Debug)",
+            "generator": "MinGW Makefiles",
+            "binaryDir": "${sourceDir}/build/ucrt64-debug",
+            "environment": {
+                "PATH": "C:/msys64/ucrt64/bin;$penv{PATH}"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "CMAKE_C_COMPILER": "C:/msys64/ucrt64/bin/gcc.exe",
+                "CMAKE_CXX_COMPILER": "C:/msys64/ucrt64/bin/g++.exe",
+                "CMAKE_RC_COMPILER": "C:/msys64/ucrt64/bin/windres.exe",
+                "CMAKE_MAKE_PROGRAM": "C:/msys64/ucrt64/bin/mingw32-make.exe"
+            }
+        },
+        {
+            "name": "ucrt64-release",
+            "displayName": "MSYS2 UCRT64 GCC (Release)",
+            "inherits": "ucrt64-debug",
+            "binaryDir": "${sourceDir}/build/ucrt64-release",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release"
+            }
+        }
+    ],
+    "buildPresets": [
+        { "name": "ucrt64-debug", "configurePreset": "ucrt64-debug" },
+        { "name": "ucrt64-release", "configurePreset": "ucrt64-release" }
+    ]
+}

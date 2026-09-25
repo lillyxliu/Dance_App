@@ -1,3 +1,0 @@
-"C:\Program Files\JetBrains\CLion 2024.3.2\bin\cmake\win\aarch64\bin\cmake.exe" -E rm -f CMakeFiles\Dance_App.dir/objects.a
-C:\mingw64\bin\ar.exe qc CMakeFiles\Dance_App.dir/objects.a @CMakeFiles\Dance_App.dir\objects1.rsp
-C:\mingw64\bin\g++.exe -g -Wl,--whole-archive CMakeFiles\Dance_App.dir/objects.a -Wl,--no-whole-archive -o Dance_App.exe -Wl,--out-implib,libDance_App.dll.a -Wl,--major-image-version,0,--minor-image-version,0 @CMakeFiles\Dance_App.dir\linkLibs.rsp

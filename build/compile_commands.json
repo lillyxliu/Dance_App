@@ -1,8 +1,0 @@
-[
-{
-  "directory": "C:/Users/lilly/ClionProjects_DSA/Dance_App/build",
-  "command": "C:\\mingw64\\bin\\g++.exe   -g -std=gnu++2a -o CMakeFiles\\Dance_App.dir\\src\\main.cpp.obj -c C:\\Users\\lilly\\ClionProjects_DSA\\Dance_App\\src\\main.cpp",
-  "file": "C:/Users/lilly/ClionProjects_DSA/Dance_App/src/main.cpp",
-  "output": "CMakeFiles/Dance_App.dir/src/main.cpp.obj"
-}
-]
