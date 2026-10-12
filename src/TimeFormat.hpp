@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -16,4 +17,12 @@ inline std::string formatTime(double seconds, bool millis = false)
     else
         std::snprintf(buf, sizeof(buf), "%d:%02d.%d", total / 60, total % 60, static_cast<int>(frac * 10));
     return buf;
+}
+
+// Index of the video frame showing at `seconds`. Everything that maps a time to a frame
+// (playback, keyframes, pose lookup) goes through here so they always agree.
+inline int frameForTime(double seconds, double fps, int frameCount)
+{
+    // The small epsilon keeps frame / fps from rounding down to the previous frame.
+    return std::clamp(static_cast<int>(seconds * fps + 1e-6), 0, std::max(frameCount - 1, 0));
 }

@@ -1,5 +1,9 @@
+#include "AppPaths.hpp"
 #include "BeatTimeline.hpp"
 #include "FileDialog.hpp"
+#include "PoseCache.hpp"
+#include "PoseExtractor.hpp"
+#include "PoseOverlay.hpp"
 #include "TimeFormat.hpp"
 #include "TimelineWidget.hpp"
 #include "VideoPlayer.hpp"
@@ -9,29 +13,95 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <string>
 #include <vector>
 
 namespace
 {
-constexpr float kControlsHeight = 215.f;
+constexpr float kControlsHeight = 242.f;
 constexpr float kTimelineHeight = 100.f;
 // Taps further apart than this start a new tap-tempo measurement.
 constexpr float kTapResetSeconds = 2.f;
 constexpr std::size_t kMaxTaps = 8;
+constexpr float kFlashRadius = 22.f;
+constexpr float kFlashMargin = 12.f;
+constexpr float kFlashFadeSeconds = 0.25f;
+// Playback advances at most a few video frames per app frame; bigger jumps are seeks.
+constexpr int kMaxPlaybackStep = 4;
 
-// Scale the video to fit inside `area` while keeping its aspect ratio, centered.
-void drawVideo(sf::RenderWindow& window, const VideoPlayer& player, sf::FloatRect area)
+// Where the video goes inside `area`: scaled to fit while keeping its aspect ratio, centered.
+sf::FloatRect videoRect(const VideoPlayer& player, sf::FloatRect area)
 {
     const sf::Vector2f frame(player.frameSize());
     const float scale = std::min(area.size.x / frame.x, area.size.y / frame.y);
+    return {area.position + (area.size - frame * scale) / 2.f, frame * scale};
+}
 
+void drawVideo(sf::RenderWindow& window, const VideoPlayer& player, sf::FloatRect rect)
+{
     sf::Sprite sprite(player.texture());
-    sprite.setScale({scale, scale});
-    sprite.setPosition(area.position + (area.size - frame * scale) / 2.f);
+    sprite.setScale(rect.size.componentWiseDiv(sf::Vector2f(player.frameSize())));
+    sprite.setPosition(rect.position);
     window.draw(sprite);
 }
+
+// Debug aid: a circle beside the video that lights up whenever a keyframe's frame is on
+// screen, then fades, so the beat grid can be checked against the video by eye.
+class KeyframeFlash
+{
+public:
+    // Call once per app frame, after anything that may have moved the playhead.
+    void update(const VideoPlayer& player, const BeatTimeline& beats, float dt)
+    {
+        brightness_ = std::max(0.f, brightness_ - dt / kFlashFadeSeconds);
+
+        // Playback can pass several video frames in one app frame, so check the skipped ones
+        // too and no beat is missed. After a seek or a step back, only the frame now showing.
+        const int frame = player.currentFrame();
+        const bool playedForward = frame > lastFrame_ && frame - lastFrame_ <= kMaxPlaybackStep;
+        const int first = playedForward ? lastFrame_ + 1 : frame;
+        lastFrame_ = frame;
+
+        for (const Keyframe& k : beats.keyframes())
+        {
+            const int keyframeFrame = frameForTime(k.time, player.fps(), player.frameCount());
+            if (keyframeFrame > frame)
+                break;
+            if (keyframeFrame >= first)
+            {
+                brightness_ = 1.f;
+                count_ = BeatTimeline::countInEight(k.beat);
+            }
+        }
+    }
+
+    // Draws to the right of the video, or inside its top-right corner when there's no room.
+    void draw(ImDrawList* dl, sf::FloatRect video, sf::FloatRect area) const
+    {
+        const float videoRight = video.position.x + video.size.x;
+        const bool roomBeside = area.position.x + area.size.x - videoRight >= 2.f * (kFlashMargin + kFlashRadius);
+        const float offset = kFlashMargin + kFlashRadius;
+        const ImVec2 center(roomBeside ? videoRight + offset : videoRight - offset, video.position.y + offset);
+
+        const auto alpha = static_cast<int>(brightness_ * 255.f);
+        dl->AddCircleFilled(center, kFlashRadius, IM_COL32(255, 240, 140, alpha));
+        dl->AddCircle(center, kFlashRadius, IM_COL32(255, 255, 255, 90), 0, 2.f); // visible when unlit
+        if (brightness_ > 0.f)
+        {
+            char label[4];
+            std::snprintf(label, sizeof(label), "%d", count_);
+            const ImVec2 size = ImGui::CalcTextSize(label);
+            dl->AddText({center.x - size.x / 2.f, center.y - size.y / 2.f}, IM_COL32(20, 20, 24, alpha), label);
+        }
+    }
+
+private:
+    int lastFrame_ = -1;
+    float brightness_ = 0.f; // 1 while a keyframe is on screen, then fades to 0
+    int count_ = 1;          // beat within the 8-count of the last keyframe shown
+};
 
 // Records tap times and estimates BPM from the average interval between them.
 class TapTempo
@@ -70,11 +140,21 @@ int main(int argc, char* argv[])
     BeatTimeline beats;
     TimelineView timelineView;
     TapTempo tapTempo;
+    KeyframeFlash keyframeFlash;
+    bool showKeyframeFlash = false;
+    PoseCache poses;
+    PoseExtractor poseExtractor(modelsDir());
+    MaskOverlay maskOverlay;
+    bool showSkeleton = true;
+    bool showMask = false;
     double bpmEdit = beats.bpm();
     std::string statusMessage;
     const std::string samplePath = std::string(DANCE_APP_ASSETS_DIR) + "/how-difficult-is-tiktack-illit-mirrored-kpop-illit-tiktak-ailris-ytmp4.savetube.vip.mp4";
 
     auto loadVideo = [&](const std::string& path) {
+        poseExtractor.reset();
+        poses.clear();
+        maskOverlay.invalidate();
         if (player.open(path))
         {
             statusMessage.clear();
@@ -107,6 +187,15 @@ int main(int argc, char* argv[])
         }
         if (target >= 0 && target < static_cast<int>(keyframes.size()))
             player.seek(keyframes[target].time);
+    };
+
+    // Find poses for every keyframe that doesn't have one yet (in the background).
+    auto detectPoses = [&] {
+        if (!player.isOpen() || poseExtractor.isRunning())
+            return;
+        auto frames = missingKeyframeFrames(beats, poses, player.fps(), player.frameCount());
+        if (!frames.empty())
+            poseExtractor.start(player.path(), std::move(frames));
     };
 
     if (argc > 1)
@@ -146,6 +235,15 @@ int main(int argc, char* argv[])
                     if (const double bpm = tapTempo.tap(); bpm > 0.0)
                         bpmEdit = bpm;
                     break;
+                case sf::Keyboard::Key::F:
+                    showKeyframeFlash = !showKeyframeFlash;
+                    break;
+                case sf::Keyboard::Key::P:
+                    detectPoses();
+                    break;
+                case sf::Keyboard::Key::O:
+                    showSkeleton = !showSkeleton;
+                    break;
                 default:
                     break;
                 }
@@ -155,6 +253,7 @@ int main(int argc, char* argv[])
         const sf::Time dt = deltaClock.restart();
         ImGui::SFML::Update(window, dt);
         player.update(dt.asSeconds());
+        poseExtractor.drainResults(poses);
 
         const sf::Vector2f windowSize(window.getSize());
 
@@ -185,6 +284,10 @@ int main(int argc, char* argv[])
             bool loop = player.isLooping();
             if (ImGui::Checkbox("Loop", &loop))
                 player.setLooping(loop);
+            ImGui::SameLine();
+            ImGui::Checkbox("Flash keyframes (F)", &showKeyframeFlash);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Debug: light a circle beside the video on every keyframe");
             ImGui::SameLine(0.f, 20.f);
             ImGui::Text("%s / %s   frame %d / %d", formatTime(player.currentTime(), true).c_str(),
                         formatTime(player.duration()).c_str(), player.currentFrame() + 1, player.frameCount());
@@ -265,8 +368,45 @@ int main(int argc, char* argv[])
             ImGui::TextDisabled("%d keyframes, %d moved", static_cast<int>(beats.keyframes().size()),
                                 beats.movedCount());
 
-            // Row 3: timeline
-            drawTimeline(player, beats, timelineView, kTimelineHeight);
+            // Row 3: poses
+            const int keyframeCount = static_cast<int>(beats.keyframes().size());
+            const int missing =
+                static_cast<int>(missingKeyframeFrames(beats, poses, player.fps(), player.frameCount()).size());
+            if (poseExtractor.isRunning())
+            {
+                const int done = poseExtractor.done(), total = poseExtractor.total();
+                char progress[48];
+                std::snprintf(progress, sizeof(progress), "Detecting poses %d / %d", done, total);
+                ImGui::ProgressBar(total > 0 ? static_cast<float>(done) / total : 0.f, {260.f, 0.f}, progress);
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel"))
+                    poseExtractor.cancel();
+            }
+            else
+            {
+                char label[64];
+                std::snprintf(label, sizeof(label), "Detect poses for %d keyframes (P)###detect", missing);
+                ImGui::BeginDisabled(missing == 0);
+                if (ImGui::Button(missing > 0 ? label : "All keyframes have poses###detect"))
+                    detectPoses();
+                ImGui::EndDisabled();
+            }
+            ImGui::SameLine(0.f, 20.f);
+            ImGui::TextDisabled("%d / %d keyframes have poses", keyframeCount - missing, keyframeCount);
+            ImGui::SameLine(0.f, 20.f);
+            ImGui::Checkbox("Skeleton (O)", &showSkeleton);
+            ImGui::SameLine();
+            ImGui::Checkbox("Mask", &showMask);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Tint the dancer using the pose model's segmentation");
+            if (const std::string error = poseExtractor.error(); !error.empty())
+            {
+                ImGui::SameLine(0.f, 20.f);
+                ImGui::TextColored({1.f, 0.4f, 0.4f, 1.f}, "%s", error.c_str());
+            }
+
+            // Row 4: timeline
+            drawTimeline(player, beats, poses, timelineView, kTimelineHeight);
             ImGui::TextDisabled("Click/drag: scrub   Drag marker: move keyframe (start beat moves the grid)   "
                                 "Right-click marker: options   Wheel: zoom   Shift+Wheel: pan   "
                                 "Left/Right: prev/next keyframe   Shift+Left/Right: step 1 frame");
@@ -285,7 +425,21 @@ int main(int argc, char* argv[])
         // ---- Draw ----
         window.clear(sf::Color(20, 20, 24));
         if (player.isOpen())
-            drawVideo(window, player, sf::FloatRect({0.f, 0.f}, {windowSize.x, windowSize.y - kControlsHeight}));
+        {
+            const sf::FloatRect videoArea({0.f, 0.f}, {windowSize.x, windowSize.y - kControlsHeight});
+            const sf::FloatRect video = videoRect(player, videoArea);
+            drawVideo(window, player, video);
+            if (const Pose* pose = poses.find(player.currentFrame()))
+            {
+                if (showMask)
+                    maskOverlay.draw(window, *pose, player.currentFrame(), player.frameSize(), video);
+                if (showSkeleton)
+                    drawSkeleton(window, *pose, video);
+            }
+            keyframeFlash.update(player, beats, dt.asSeconds());
+            if (showKeyframeFlash)
+                keyframeFlash.draw(ImGui::GetBackgroundDrawList(), video, videoArea);
+        }
         ImGui::SFML::Render(window);
         window.display();
     }

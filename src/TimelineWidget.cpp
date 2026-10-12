@@ -1,6 +1,7 @@
 #include "TimelineWidget.hpp"
 
 #include "BeatTimeline.hpp"
+#include "PoseCache.hpp"
 #include "TimeFormat.hpp"
 #include "VideoPlayer.hpp"
 
@@ -32,6 +33,9 @@ constexpr ImU32 kMarkerOutline = IM_COL32(0, 0, 0, 200);
 constexpr ImU32 kText = IM_COL32(220, 220, 230, 255);
 constexpr ImU32 kTextDim = IM_COL32(160, 160, 175, 255);
 constexpr ImU32 kPlayhead = IM_COL32(255, 70, 70, 255);
+constexpr ImU32 kPoseFound = IM_COL32(90, 220, 110, 255);
+constexpr ImU32 kPoseMissing = IM_COL32(200, 70, 70, 255);
+constexpr float kPoseDotRadius = 2.5f;
 
 // Smallest "nice" ruler step that keeps labels at least minPixels apart.
 double rulerStep(float pixelsPerSecond, float minPixels)
@@ -51,7 +55,7 @@ void drawDiamond(ImDrawList* dl, ImVec2 c, float r, ImU32 fill)
 }
 }
 
-void drawTimeline(VideoPlayer& player, BeatTimeline& beats, TimelineView& view, float height)
+void drawTimeline(VideoPlayer& player, BeatTimeline& beats, const PoseCache& poses, TimelineView& view, float height)
 {
     ImGuiIO& io = ImGui::GetIO();
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -207,6 +211,11 @@ void drawTimeline(VideoPlayer& player, BeatTimeline& beats, TimelineView& view, 
         const bool highlighted = i == hoveredKeyframe || i == view.dragKeyframe;
         drawDiamond(dl, {x, markerY}, highlighted ? kMarkerRadius + 2.f : kMarkerRadius, color);
 
+        // Pose status above the marker: green = found, red = no dancer found, none = not run yet.
+        if (const Pose* pose = poses.find(frameForTime(k.time, fps, player.frameCount())))
+            dl->AddCircleFilled({x, markerY - kMarkerRadius - 5.f}, kPoseDotRadius,
+                                pose->detected ? kPoseFound : kPoseMissing);
+
         if (showCounts)
         {
             std::snprintf(label, sizeof(label), "%d", count);
@@ -232,6 +241,12 @@ void drawTimeline(VideoPlayer& player, BeatTimeline& beats, TimelineView& view, 
         ImGui::Text("%s", formatTime(k.time, true).c_str());
         if (k.moved)
             ImGui::TextColored({1.f, 0.65f, 0.25f, 1.f}, "Moved off the BPM grid");
+        if (const Pose* pose = poses.find(frameForTime(k.time, fps, player.frameCount())); !pose)
+            ImGui::TextDisabled("Pose: not detected yet");
+        else if (pose->detected)
+            ImGui::TextColored({0.35f, 0.86f, 0.43f, 1.f}, "Pose: found (confidence %.2f)", pose->score);
+        else
+            ImGui::TextColored({0.85f, 0.35f, 0.35f, 1.f}, "Pose: no dancer found");
         ImGui::TextDisabled(hoveredKeyframe == 0 ? "Drag to shift the whole grid" : "Drag to adjust, right-click for options");
         ImGui::EndTooltip();
     }

@@ -35,44 +35,70 @@ FetchContent_MakeAvailable(imgui-sfml)
 # ---- OpenCV (video decoding; installed via MSYS2: mingw-w64-ucrt-x86_64-opencv) ----
 find_package(OpenCV REQUIRED COMPONENTS core imgproc videoio)
 
+# ---- ONNX Runtime (pose models; installed via MSYS2: mingw-w64-ucrt-x86_64-onnxruntime) ----
+find_package(onnxruntime CONFIG REQUIRED)
+
 add_executable(Dance_App
     src/main.cpp
     src/VideoPlayer.cpp
     src/FileDialog.cpp
+    src/AppPaths.cpp
     src/BeatTimeline.cpp
     src/TimelineWidget.cpp
+    src/BlazePoseMath.cpp
+    src/PoseEstimator.cpp
+    src/PoseExtractor.cpp
+    src/PoseOverlay.cpp
 )
 
 target_include_directories(Dance_App PRIVATE src)
 
 target_compile_definitions(Dance_App PRIVATE
     DANCE_APP_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets"
+    DANCE_APP_MODELS_DIR="${CMAKE_SOURCE_DIR}/models"
 )
 
 target_link_libraries(Dance_App PRIVATE
     SFML::Graphics
     ImGui-SFML::ImGui-SFML
     ${OpenCV_LIBS}
+    onnxruntime::onnxruntime
 )
 
 if(WIN32)
     target_link_libraries(Dance_App PRIVATE comdlg32)
 endif()
 
-if(MINGW)
-    # OpenCV is a shared library, so a fully -static exe isn't possible anymore.
-    # Instead, copy every DLL the exe needs (OpenCV, FFmpeg, libstdc++, ...) from
-    # the MSYS2 bin folder next to the exe. Windows searches the exe's folder
-    # first, so the old C:\mingw64\bin\libstdc++-6.dll on PATH is never picked up.
-    get_filename_component(MINGW_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
-    add_custom_command(TARGET Dance_App POST_BUILD
-        COMMAND ${CMAKE_COMMAND}
-            -DEXE=$<TARGET_FILE:Dance_App>
-            -DSEARCH_DIR=${MINGW_BIN_DIR}
-            -P ${CMAKE_SOURCE_DIR}/cmake/CopyRuntimeDlls.cmake
-        COMMENT "Copying runtime DLLs next to Dance_App.exe"
-    )
-endif()
+# Ship the pose models next to the exe so its folder works on its own.
+add_custom_command(TARGET Dance_App POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/models $<TARGET_FILE_DIR:Dance_App>/models
+    COMMENT "Copying pose models next to Dance_App"
+)
+
+# OpenCV and ONNX Runtime are shared libraries, so a fully -static exe isn't possible.
+# Instead, copy every DLL an exe needs (OpenCV, FFmpeg, ONNX Runtime, libstdc++, ...) from
+# the MSYS2 bin folder next to it. Windows searches the exe's folder first, which matters:
+# the old C:\mingw64\bin\libstdc++-6.dll is on PATH, and System32 has its own, older
+# onnxruntime.dll (Windows ML) that would otherwise win over MSYS2's.
+# The directly linked DLLs are copied first so the dependency scan also finds those copies
+# instead of the System32 one.
+function(copy_runtime_dlls target)
+    if(MINGW)
+        get_filename_component(mingw_bin_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_RUNTIME_DLLS:${target}> $<TARGET_FILE_DIR:${target}>
+            COMMAND ${CMAKE_COMMAND}
+                -DEXE=$<TARGET_FILE:${target}>
+                -DSEARCH_DIR=${mingw_bin_dir}
+                -P ${CMAKE_SOURCE_DIR}/cmake/CopyRuntimeDlls.cmake
+            COMMENT "Copying runtime DLLs next to ${target}"
+            COMMAND_EXPAND_LISTS
+        )
+    endif()
+endfunction()
+
+copy_runtime_dlls(Dance_App)
 
 # ---- Tests ----
 enable_testing()
@@ -85,3 +111,29 @@ if(MINGW)
     target_link_options(BeatTimelineTests PRIVATE -static)
 endif()
 add_test(NAME BeatTimelineTests COMMAND BeatTimelineTests)
+
+add_executable(PoseMathTests
+    tests/PoseMathTests.cpp
+    src/BlazePoseMath.cpp
+    src/BeatTimeline.cpp
+)
+target_include_directories(PoseMathTests PRIVATE src)
+target_link_libraries(PoseMathTests PRIVATE ${OpenCV_LIBS})
+copy_runtime_dlls(PoseMathTests)
+add_test(NAME PoseMathTests COMMAND PoseMathTests)
+
+# Runs the real models on the sample video; reports "skipped" if either is missing.
+add_executable(PoseEstimatorTests
+    tests/PoseEstimatorTests.cpp
+    src/PoseEstimator.cpp
+    src/BlazePoseMath.cpp
+)
+target_include_directories(PoseEstimatorTests PRIVATE src)
+target_compile_definitions(PoseEstimatorTests PRIVATE
+    DANCE_APP_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets"
+    DANCE_APP_MODELS_DIR="${CMAKE_SOURCE_DIR}/models"
+)
+target_link_libraries(PoseEstimatorTests PRIVATE ${OpenCV_LIBS} opencv_imgcodecs onnxruntime::onnxruntime)
+copy_runtime_dlls(PoseEstimatorTests)
+add_test(NAME PoseEstimatorTests COMMAND PoseEstimatorTests)
+set_tests_properties(PoseEstimatorTests PROPERTIES SKIP_RETURN_CODE 77)

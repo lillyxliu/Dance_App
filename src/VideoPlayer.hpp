@@ -46,7 +46,6 @@ private:
     void seekToFrame(int index);
     // Put frame `index` in the texture, decoding forward when close and seeking otherwise.
     void showFrame(int index);
-    int frameForTime(double seconds) const;
 
     cv::VideoCapture capture_;
     cv::Mat frameBgr_;

@@ -1,6 +1,7 @@
 #pragma once
 
 class BeatTimeline;
+class PoseCache;
 class VideoPlayer;
 
 // Per-timeline UI state that persists between frames (zoom, scroll, current drag).
@@ -22,6 +23,6 @@ struct TimelineView
     int menuKeyframe = -1;
 };
 
-// Draws the scrubbable timeline (time ruler, beat keyframes, playhead) filling the
-// available width, and handles all mouse interaction with it.
-void drawTimeline(VideoPlayer& player, BeatTimeline& beats, TimelineView& view, float height);
+// Draws the scrubbable timeline (time ruler, beat keyframes with their pose status, playhead)
+// filling the available width, and handles all mouse interaction with it.
+void drawTimeline(VideoPlayer& player, BeatTimeline& beats, const PoseCache& poses, TimelineView& view, float height);

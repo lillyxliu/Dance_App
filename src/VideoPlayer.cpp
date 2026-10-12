@@ -1,5 +1,7 @@
 #include "VideoPlayer.hpp"
 
+#include "TimeFormat.hpp"
+
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -61,7 +63,7 @@ void VideoPlayer::update(float dt)
         playing_ = false;
     }
 
-    showFrame(frameForTime(currentTime_));
+    showFrame(frameForTime(currentTime_, fps_, frameCount_));
 }
 
 void VideoPlayer::play()
@@ -88,7 +90,7 @@ void VideoPlayer::seek(double seconds)
     if (!isOpen())
         return;
     currentTime_ = std::clamp(seconds, 0.0, duration());
-    showFrame(frameForTime(currentTime_));
+    showFrame(frameForTime(currentTime_, fps_, frameCount_));
 }
 
 void VideoPlayer::stepFrames(int n)
@@ -127,12 +129,6 @@ void VideoPlayer::showFrame(int index)
         ++currentFrame_;
     if (!readNextFrame())
         playing_ = false; // stream ended earlier than the reported frame count
-}
-
-int VideoPlayer::frameForTime(double seconds) const
-{
-    // The small epsilon keeps frame / fps from rounding down to the previous frame.
-    return std::clamp(static_cast<int>(seconds * fps_ + 1e-6), 0, std::max(frameCount_ - 1, 0));
 }
 
 void VideoPlayer::seekToFrame(int index)
