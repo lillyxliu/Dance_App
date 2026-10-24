@@ -4,6 +4,7 @@
 #include "PoseCache.hpp"
 #include "PoseExtractor.hpp"
 #include "PoseOverlay.hpp"
+#include "ScreenRecorder.hpp"
 #include "TimeFormat.hpp"
 #include "TimelineWidget.hpp"
 #include "VideoPlayer.hpp"
@@ -20,8 +21,14 @@
 
 namespace
 {
-constexpr float kControlsHeight = 242.f;
-constexpr float kTimelineHeight = 100.f;
+// The controls panel without the timeline, which adds its own (adjustable) height.
+constexpr float kControlsBaseHeight = 142.f;
+// The video keeps at least this much height however tall the timeline is made.
+constexpr float kMinVideoHeight = 120.f;
+// The grab strip above the controls that resizes the timeline.
+constexpr float kDividerHeight = 6.f;
+// Space between the video and the mask in the split view (and in recordings of it).
+constexpr float kSplitGap = 8.f;
 // Taps further apart than this start a new tap-tempo measurement.
 constexpr float kTapResetSeconds = 2.f;
 constexpr std::size_t kMaxTaps = 8;
@@ -30,6 +37,13 @@ constexpr float kFlashMargin = 12.f;
 constexpr float kFlashFadeSeconds = 0.25f;
 // Playback advances at most a few video frames per app frame; bigger jumps are seeks.
 constexpr int kMaxPlaybackStep = 4;
+
+// The file name of a UTF-8 path, without its folder or extension.
+std::string fileStem(const std::string& path)
+{
+    const std::u8string stem = std::filesystem::path(std::u8string(path.begin(), path.end())).stem().u8string();
+    return {stem.begin(), stem.end()};
+}
 
 // Where the video goes inside `area`: scaled to fit while keeping its aspect ratio, centered.
 sf::FloatRect videoRect(const VideoPlayer& player, sf::FloatRect area)
@@ -45,6 +59,24 @@ void drawVideo(sf::RenderWindow& window, const VideoPlayer& player, sf::FloatRec
     sprite.setScale(rect.size.componentWiseDiv(sf::Vector2f(player.frameSize())));
     sprite.setPosition(rect.position);
     window.draw(sprite);
+}
+
+// The split view's right pane: the mask alone, solid on black where the dancer is. `pose` is the
+// pose found on `frame`; without one (masks only exist on keyframes) `hint` is shown instead.
+void drawMaskAlone(sf::RenderWindow& window, MaskOverlay& maskOverlay, const Pose* pose, int frame,
+                   sf::FloatRect rect, const char* hint)
+{
+    sf::RectangleShape background(rect.size);
+    background.setPosition(rect.position);
+    background.setFillColor(sf::Color::Black);
+    window.draw(background);
+
+    if (pose && maskOverlay.draw(window, *pose, frame, rect, 1.f))
+        return;
+    const ImVec2 size = ImGui::CalcTextSize(hint);
+    const ImVec2 center(rect.position.x + rect.size.x / 2.f, rect.position.y + rect.size.y / 2.f);
+    ImGui::GetBackgroundDrawList()->AddText({center.x - size.x / 2.f, center.y - size.y / 2.f},
+                                            IM_COL32(140, 140, 150, 255), hint);
 }
 
 // Debug aid: a circle beside the video that lights up whenever a keyframe's frame is on
@@ -144,17 +176,25 @@ int main(int argc, char* argv[])
     bool showKeyframeFlash = false;
     PoseCache poses;
     PoseExtractor poseExtractor(modelsDir());
-    MaskOverlay maskOverlay;
+    MaskOverlay maskOverlay;      // tint over the video
+    MaskOverlay splitMaskOverlay; // the split view's mask pane, which may show a different frame's pose
     bool showSkeleton = true;
     bool showMask = false;
+    bool showSplit = false;
+    bool holdSplitMask = false;
+    ScreenRecorder screenRecorder(static_cast<int>(kSplitGap));
+    float timelineHeight = kTimelineDefaultHeight;
     double bpmEdit = beats.bpm();
     std::string statusMessage;
     const std::string samplePath = std::string(DANCE_APP_ASSETS_DIR) + "/how-difficult-is-tiktack-illit-mirrored-kpop-illit-tiktak-ailris-ytmp4.savetube.vip.mp4";
+    sf::Clock deltaClock;
 
     auto loadVideo = [&](const std::string& path) {
+        screenRecorder.stop();
         poseExtractor.reset();
         poses.clear();
         maskOverlay.invalidate();
+        splitMaskOverlay.invalidate();
         if (player.open(path))
         {
             statusMessage.clear();
@@ -198,10 +238,23 @@ int main(int argc, char* argv[])
             poseExtractor.start(player.path(), std::move(frames));
     };
 
+    // Asks where to save, then records from the next frame drawn; or stops the recording.
+    auto toggleRecording = [&] {
+        if (screenRecorder.isRecording())
+        {
+            screenRecorder.stop();
+            return;
+        }
+        if (!player.isOpen())
+            return;
+        if (auto path = saveVideoFileDialog(window.getNativeHandle(), fileStem(player.path()) + " - pose.mp4"))
+            screenRecorder.start(*path);
+        deltaClock.restart(); // the dialog blocks the app; don't let playback jump ahead by however long it was open
+    };
+
     if (argc > 1)
         loadVideo(argv[1]);
 
-    sf::Clock deltaClock;
     while (window.isOpen())
     {
         while (const std::optional event = window.pollEvent())
@@ -244,6 +297,15 @@ int main(int argc, char* argv[])
                 case sf::Keyboard::Key::O:
                     showSkeleton = !showSkeleton;
                     break;
+                case sf::Keyboard::Key::M:
+                    showSplit = !showSplit;
+                    break;
+                case sf::Keyboard::Key::H:
+                    holdSplitMask = !holdSplitMask;
+                    break;
+                case sf::Keyboard::Key::R:
+                    toggleRecording();
+                    break;
                 default:
                     break;
                 }
@@ -256,10 +318,14 @@ int main(int argc, char* argv[])
         poseExtractor.drainResults(poses);
 
         const sf::Vector2f windowSize(window.getSize());
+        // The controls fill the bottom of the window, as tall as the timeline needs; the video gets the rest.
+        timelineHeight = std::clamp(timelineHeight, kTimelineDefaultHeight,
+                                    std::max(kTimelineDefaultHeight, windowSize.y - kControlsBaseHeight - kMinVideoHeight));
+        const float controlsTop = windowSize.y - kControlsBaseHeight - timelineHeight;
 
         // ---- Controls panel, pinned to the bottom of the window ----
-        ImGui::SetNextWindowPos({0.f, windowSize.y - kControlsHeight});
-        ImGui::SetNextWindowSize({windowSize.x, kControlsHeight});
+        ImGui::SetNextWindowPos({0.f, controlsTop});
+        ImGui::SetNextWindowSize({windowSize.x, windowSize.y - controlsTop});
         ImGui::Begin("Controls", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
@@ -284,6 +350,41 @@ int main(int argc, char* argv[])
             bool loop = player.isLooping();
             if (ImGui::Checkbox("Loop", &loop))
                 player.setLooping(loop);
+
+            ImGui::SameLine();
+            const bool recording = screenRecorder.isRecording();
+            if (recording)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.14f, 0.14f, 1.f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.2f, 0.2f, 1.f));
+            }
+            if (ImGui::Button(recording ? "Stop recording (R)" : "Record (R)"))
+                toggleRecording();
+            if (recording)
+                ImGui::PopStyleColor(2);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Record the video (and the mask beside it in split view) to an MP4 as it plays.\n"
+                                  "Pausing pauses the recording.");
+            const Mp4Writer& recordingFile = screenRecorder.writer();
+            if (recording)
+            {
+                ImGui::SameLine();
+                ImGui::TextColored({1.f, 0.35f, 0.35f, 1.f}, "REC %s",
+                                   formatTime(recordingFile.frameCount() / recordingFile.fps()).c_str());
+            }
+            else if (recordingFile.state() == Mp4Writer::State::Saving)
+            {
+                ImGui::SameLine();
+                ImGui::TextDisabled("Saving...");
+            }
+            else if (!recordingFile.path().empty())
+            {
+                ImGui::SameLine();
+                ImGui::TextDisabled("Recording saved");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("%s", recordingFile.path().c_str());
+            }
+
             ImGui::SameLine();
             ImGui::Checkbox("Flash keyframes (F)", &showKeyframeFlash);
             if (ImGui::IsItemHovered())
@@ -398,7 +499,17 @@ int main(int argc, char* argv[])
             ImGui::SameLine();
             ImGui::Checkbox("Mask", &showMask);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Tint the dancer using the pose model's segmentation");
+                ImGui::SetTooltip("Tint the dancer using the pose model's segmentation (closer limbs are brighter)");
+            ImGui::SameLine();
+            ImGui::Checkbox("Split view (M)", &showSplit);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Show the video on the left and only the pose model's segmentation mask on the right");
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!showSplit);
+            ImGui::Checkbox("Hold mask (H)", &holdSplitMask);
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Split view: keep each keyframe's mask up until the next keyframe");
             if (const std::string error = poseExtractor.error(); !error.empty())
             {
                 ImGui::SameLine(0.f, 20.f);
@@ -406,7 +517,7 @@ int main(int argc, char* argv[])
             }
 
             // Row 4: timeline
-            drawTimeline(player, beats, poses, timelineView, kTimelineHeight);
+            drawTimeline(player, beats, poses, timelineView, timelineHeight);
             ImGui::TextDisabled("Click/drag: scrub   Drag marker: move keyframe (start beat moves the grid)   "
                                 "Right-click marker: options   Wheel: zoom   Shift+Wheel: pan   "
                                 "Left/Right: prev/next keyframe   Shift+Left/Right: step 1 frame");
@@ -422,23 +533,75 @@ int main(int argc, char* argv[])
 
         ImGui::End();
 
+        // ---- Divider between the video and the controls: drag it to resize the timeline ----
+        if (player.isOpen())
+        {
+            ImGui::SetNextWindowPos({0.f, controlsTop - kDividerHeight});
+            ImGui::SetNextWindowSize({windowSize.x, kDividerHeight});
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.f, 0.f});
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, {1.f, 1.f});
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+            ImGui::Begin("##divider", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_NoSavedSettings);
+            ImGui::PopStyleVar(3);
+
+            ImGui::InvisibleButton("##resize", {windowSize.x, kDividerHeight});
+            const bool dragging = ImGui::IsItemActive();
+            const bool hovered = ImGui::IsItemHovered();
+            if (dragging || hovered)
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+            if (dragging) // keep the divider under the mouse
+                timelineHeight = windowSize.y - kControlsBaseHeight - ImGui::GetIO().MousePos.y - kDividerHeight / 2.f;
+            if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                timelineHeight = kTimelineDefaultHeight;
+            if (!dragging)
+                ImGui::SetItemTooltip("Drag to resize the timeline (double-click to reset)");
+
+            const ImVec2 grip(windowSize.x / 2.f, controlsTop - kDividerHeight / 2.f);
+            ImGui::GetWindowDrawList()->AddRectFilled(
+                {grip.x - 24.f, grip.y - 2.f}, {grip.x + 24.f, grip.y + 2.f},
+                dragging || hovered ? IM_COL32(210, 210, 225, 255) : IM_COL32(110, 110, 125, 255), 2.f);
+            ImGui::End();
+        }
+
         // ---- Draw ----
         window.clear(sf::Color(20, 20, 24));
         if (player.isOpen())
         {
-            const sf::FloatRect videoArea({0.f, 0.f}, {windowSize.x, windowSize.y - kControlsHeight});
-            const sf::FloatRect video = videoRect(player, videoArea);
+            // The split view halves the video area: the video on the left, the mask alone on the right.
+            const sf::FloatRect videoArea({0.f, 0.f}, {windowSize.x, controlsTop});
+            const float paneWidth = showSplit ? (videoArea.size.x - kSplitGap) / 2.f : videoArea.size.x;
+            const sf::FloatRect leftPane({0.f, 0.f}, {paneWidth, videoArea.size.y});
+            const sf::FloatRect video = videoRect(player, leftPane);
             drawVideo(window, player, video);
-            if (const Pose* pose = poses.find(player.currentFrame()))
+            const Pose* pose = poses.find(player.currentFrame());
+            if (pose)
             {
                 if (showMask)
-                    maskOverlay.draw(window, *pose, player.currentFrame(), player.frameSize(), video);
+                    maskOverlay.draw(window, *pose, player.currentFrame(), video, MaskOverlay::kTintOpacity);
                 if (showSkeleton)
                     drawSkeleton(window, *pose, video);
             }
+            std::vector<sf::FloatRect> panes{video};
+            if (showSplit)
+            {
+                // Holding keeps the last keyframe's mask up until the next keyframe. The video side never holds.
+                const int maskFrame =
+                    holdSplitMask ? heldKeyframeFrame(beats, player.currentFrame(), player.fps(), player.frameCount())
+                                  : player.currentFrame();
+                const sf::FloatRect rightPane({paneWidth + kSplitGap, 0.f}, {paneWidth, videoArea.size.y});
+                const sf::FloatRect mask = videoRect(player, rightPane);
+                drawMaskAlone(window, splitMaskOverlay, poses.find(maskFrame), maskFrame, mask,
+                              holdSplitMask ? "No mask for this keyframe yet" : "No mask on this frame");
+                panes.push_back(mask);
+            }
+            // Before ImGui renders, so the recording only has the panes (no UI, hints or flash).
+            if (!screenRecorder.capture(window, panes, player))
+                statusMessage = "Could not create the recording file. Is it open in another program?";
             keyframeFlash.update(player, beats, dt.asSeconds());
             if (showKeyframeFlash)
-                keyframeFlash.draw(ImGui::GetBackgroundDrawList(), video, videoArea);
+                keyframeFlash.draw(ImGui::GetBackgroundDrawList(), video, leftPane);
         }
         ImGui::SFML::Render(window);
         window.display();

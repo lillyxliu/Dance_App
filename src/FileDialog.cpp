@@ -11,6 +11,17 @@
 #include <windows.h>
 #include <commdlg.h>
 
+namespace
+{
+std::string toUtf8(const wchar_t* text)
+{
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    std::string utf8(size - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, utf8.data(), size, nullptr, nullptr);
+    return utf8;
+}
+}
+
 std::optional<std::string> openVideoFileDialog(sf::WindowHandle owner)
 {
     wchar_t fileName[MAX_PATH] = L"";
@@ -27,16 +38,38 @@ std::optional<std::string> openVideoFileDialog(sf::WindowHandle owner)
 
     if (!GetOpenFileNameW(&ofn))
         return std::nullopt;
+    return toUtf8(fileName);
+}
 
-    const int size = WideCharToMultiByte(CP_UTF8, 0, fileName, -1, nullptr, 0, nullptr, nullptr);
-    std::string utf8(size - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, fileName, -1, utf8.data(), size, nullptr, nullptr);
-    return utf8;
+std::optional<std::string> saveVideoFileDialog(sf::WindowHandle owner, const std::string& defaultName)
+{
+    wchar_t fileName[MAX_PATH] = L"";
+    if (MultiByteToWideChar(CP_UTF8, 0, defaultName.c_str(), -1, fileName, MAX_PATH) == 0)
+        fileName[0] = L'\0'; // too long for the buffer: start with no name rather than a cut-off one
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"MP4 Video (*.mp4)\0*.mp4\0";
+    ofn.lpstrDefExt = L"mp4";
+    ofn.lpstrFile = fileName;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"Save Recording As";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if (!GetSaveFileNameW(&ofn))
+        return std::nullopt;
+    return toUtf8(fileName);
 }
 
 #else
 
 std::optional<std::string> openVideoFileDialog(sf::WindowHandle)
+{
+    return std::nullopt; // TODO: native dialog on other platforms
+}
+
+std::optional<std::string> saveVideoFileDialog(sf::WindowHandle, const std::string&)
 {
     return std::nullopt; // TODO: native dialog on other platforms
 }

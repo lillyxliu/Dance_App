@@ -23,6 +23,9 @@ struct TimelineView
     int menuKeyframe = -1;
 };
 
+// The timeline's normal height. Drawn taller, its markers and labels grow with it.
+constexpr float kTimelineDefaultHeight = 100.f;
+
 // Draws the scrubbable timeline (time ruler, beat keyframes with their pose status, playhead)
 // filling the available width, and handles all mouse interaction with it.
 void drawTimeline(VideoPlayer& player, BeatTimeline& beats, const PoseCache& poses, TimelineView& view, float height);

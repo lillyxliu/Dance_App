@@ -1,14 +1,17 @@
 #include "PoseOverlay.hpp"
 
+#include "MaskDepth.hpp"
+
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace
 {
 constexpr float kMinVisibility = 0.5f;
-constexpr double kMaskOpacity = 0.45;
 const sf::Color kLeftColor(255, 150, 40);
 const sf::Color kRightColor(40, 190, 255);
 const sf::Color kCenterColor(235, 235, 235);
@@ -76,40 +79,54 @@ void drawSkeleton(sf::RenderTarget& target, const Pose& pose, sf::FloatRect vide
     }
 }
 
-void MaskOverlay::draw(sf::RenderTarget& target, const Pose& pose, int frame, sf::Vector2u frameSize,
-                       sf::FloatRect videoRect)
+bool MaskOverlay::draw(sf::RenderTarget& target, const Pose& pose, int frame, sf::FloatRect videoRect, float opacity)
 {
-    if (!pose.detected || pose.mask.empty() || frameSize.x == 0 || frameSize.y == 0)
-        return;
+    // The texture is built at the size it's shown rather than at the video's resolution, so the
+    // painted body parts stay sharp however much the video is scaled up.
+    const sf::Vector2u size(static_cast<unsigned>(std::lround(videoRect.size.x)),
+                            static_cast<unsigned>(std::lround(videoRect.size.y)));
+    if (!pose.detected || pose.mask.empty() || size.x == 0 || size.y == 0)
+        return false;
 
-    if (frame != frame_ || texture_.getSize() != frameSize)
+    if (frame != frame_ || texture_.getSize() != size)
     {
-        // Map the 256x256 crop-space mask onto the full frame, then tint it.
-        cv::Matx23f cropToPixels = pose.maskToFrame;
+        // Map the 256x256 crop-space mask and its depth shade onto the texture. The shade is
+        // kMaskDepthScale times finer than the mask, so each of its pixels covers that much less.
+        cv::Matx23f maskToPixels = pose.maskToFrame;
         for (int c = 0; c < 3; ++c)
         {
-            cropToPixels(0, c) *= static_cast<float>(frameSize.x);
-            cropToPixels(1, c) *= static_cast<float>(frameSize.y);
+            maskToPixels(0, c) *= static_cast<float>(size.x);
+            maskToPixels(1, c) *= static_cast<float>(size.y);
         }
-        const cv::Size size(static_cast<int>(frameSize.x), static_cast<int>(frameSize.y));
-        cv::Mat warped;
-        cv::warpAffine(pose.mask, warped, cv::Mat(cropToPixels), size, cv::INTER_LINEAR, cv::BORDER_CONSTANT, 0);
-        cv::Mat alpha;
-        warped.convertTo(alpha, CV_8U, kMaskOpacity);
-        const std::vector<cv::Mat> channels{cv::Mat(size, CV_8U, cv::Scalar(kMaskColor.r)),
-                                            cv::Mat(size, CV_8U, cv::Scalar(kMaskColor.g)),
-                                            cv::Mat(size, CV_8U, cv::Scalar(kMaskColor.b)), alpha};
+        cv::Matx23f shadeToPixels = maskToPixels;
+        for (int r = 0; r < 2; ++r)
+            for (int c = 0; c < 2; ++c)
+                shadeToPixels(r, c) /= static_cast<float>(kMaskDepthScale);
+        const cv::Size cvSize(static_cast<int>(size.x), static_cast<int>(size.y));
+        cv::Mat alpha, shade;
+        cv::warpAffine(pose.mask, alpha, cv::Mat(maskToPixels), cvSize, cv::INTER_LINEAR, cv::BORDER_CONSTANT, 0);
+        cv::warpAffine(maskDepthShade(pose), shade, cv::Mat(shadeToPixels), cvSize, cv::INTER_LINEAR,
+                       cv::BORDER_CONSTANT, 0);
+
+        // Closer body parts are brighter. The texture's alpha is the mask itself, so the opacity is
+        // applied when drawing.
+        std::vector<cv::Mat> channels;
+        for (const std::uint8_t c : {kMaskColor.r, kMaskColor.g, kMaskColor.b})
+            channels.push_back(shade * (c / 255.0));
+        channels.push_back(alpha);
         cv::Mat rgba;
         cv::merge(channels, rgba);
 
-        if (texture_.getSize() != frameSize && !texture_.resize(frameSize))
-            return;
+        if (texture_.getSize() != size && !texture_.resize(size))
+            return false;
         texture_.update(rgba.data);
         frame_ = frame;
     }
 
     sf::Sprite sprite(texture_);
+    sprite.setColor(sf::Color(255, 255, 255, static_cast<std::uint8_t>(std::round(opacity * 255.f))));
     sprite.setPosition(videoRect.position);
-    sprite.setScale({videoRect.size.x / frameSize.x, videoRect.size.y / frameSize.y});
+    sprite.setScale({videoRect.size.x / size.x, videoRect.size.y / size.y});
     target.draw(sprite);
+    return true;
 }

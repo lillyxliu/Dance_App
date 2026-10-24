@@ -41,3 +41,19 @@ inline std::vector<int> missingKeyframeFrames(const BeatTimeline& beats, const P
     frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
     return frames;
 }
+
+// Frame of the last keyframe showing at or before `frame` (what a view that holds each keyframe until
+// the next one shows), or -1 before the start beat. Compares frames, not times, so it switches on
+// exactly the frame the keyframe's pose is cached under.
+inline int heldKeyframeFrame(const BeatTimeline& beats, int frame, double fps, int frameCount)
+{
+    int held = -1;
+    for (const Keyframe& k : beats.keyframes())
+    {
+        const int keyframeFrame = frameForTime(k.time, fps, frameCount);
+        if (keyframeFrame > frame)
+            break;
+        held = keyframeFrame;
+    }
+    return held;
+}

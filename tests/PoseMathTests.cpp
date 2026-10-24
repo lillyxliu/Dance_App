@@ -1,11 +1,13 @@
-// Tests for the BlazePose geometry/decoding and the pose cache. No models needed.
+// Tests for the BlazePose geometry/decoding, the pose cache and the mask's depth shading. No models needed.
 #include "BlazePoseMath.hpp"
+#include "MaskDepth.hpp"
 #include "PoseCache.hpp"
 #include "TimeFormat.hpp"
 
 #include <opencv2/imgproc.hpp>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <numbers>
 #include <vector>
@@ -173,6 +175,69 @@ int main()
         CHECK((missingKeyframeFrames(beats, cache, 30.0, 60) == std::vector<int>{30, 45}));
         // At a very low frame rate two keyframes share a frame; it's listed once.
         CHECK((missingKeyframeFrames(beats, PoseCache{}, 1.0, 2) == std::vector<int>{0, 1}));
+    }
+
+    // ---- Held keyframe: the last keyframe's frame until the next one ----
+    {
+        BeatTimeline beats;
+        beats.reset(2.0); // keyframe frames 0, 15, 30, 45 at 30 fps
+        CHECK(heldKeyframeFrame(beats, 0, 30.0, 60) == 0);
+        CHECK(heldKeyframeFrame(beats, 14, 30.0, 60) == 0);
+        CHECK(heldKeyframeFrame(beats, 15, 30.0, 60) == 15);
+        CHECK(heldKeyframeFrame(beats, 59, 30.0, 60) == 45);
+        beats.setStartTime(0.5);
+        CHECK(heldKeyframeFrame(beats, 10, 30.0, 60) == -1); // before the start beat
+        // A keyframe between frames is held from the frame it's cached under (frame 30 for 1.02 s).
+        beats.moveKeyframe(1, 1.02);
+        CHECK(heldKeyframeFrame(beats, 30, 30.0, 60) == 30);
+    }
+
+    // ---- Mask depth shading ----
+    {
+        // A square frame whose 256x256 mask crop covers it exactly, so crop pixel = normalized * 256.
+        Pose pose;
+        pose.detected = true;
+        pose.mask = cv::Mat(256, 256, CV_8U, cv::Scalar(255));
+        pose.maskToFrame = cv::Matx23f(1.f / 256, 0.f, 0.f, 0.f, 1.f / 256, 0.f);
+        const auto place = [&](PoseLandmark i, float x, float y, float z = 0.f) {
+            pose.landmarks[i] = {x / 256.f, y / 256.f, z / 256.f, 1.f, 1.f};
+        };
+        // Everything at the hips except the torso and the right arm, whose forearm crosses the torso.
+        for (int i = 0; i < kNumPoseLandmarks; ++i)
+            place(static_cast<PoseLandmark>(i), 128.f, 150.f);
+        place(LeftShoulder, 156.f, 80.f);
+        place(RightShoulder, 100.f, 80.f);
+        place(LeftHip, 148.f, 150.f);
+        place(RightHip, 108.f, 150.f);
+        const auto armDepth = [&](float z) {
+            place(RightElbow, 110.f, 115.f, z);
+            place(RightWrist, 170.f, 115.f, z);
+            place(RightIndex, 170.f, 115.f, z);
+            return maskDepthShade(pose);
+        };
+        // The shade is finer than the mask; look things up by crop pixel.
+        const auto at = [](const cv::Mat& shade, cv::Point cropPixel) {
+            return static_cast<int>(shade.at<std::uint8_t>(cropPixel * kMaskDepthScale));
+        };
+        const cv::Point overlap(140, 115), torsoOnly(140, 135);
+
+        const cv::Mat front = armDepth(-60.f); // forearm close to the camera, in front of the torso
+        CHECK(front.size() == pose.mask.size() * kMaskDepthScale && front.type() == CV_8U);
+        CHECK(cv::countNonZero(front) == static_cast<int>(front.total())); // shaded even where no part reaches
+        CHECK(at(front, overlap) > at(front, torsoOnly) + 30);
+        // No dark line where the forearm's edge crosses the torso: nothing in that column is darker.
+        double darkest = 0.0;
+        cv::minMaxLoc(front(cv::Rect(overlap.x * kMaskDepthScale, 100 * kMaskDepthScale, 1, 40 * kMaskDepthScale)),
+                      &darkest);
+        CHECK(darkest == at(front, torsoOnly));
+
+        const cv::Mat behind = armDepth(60.f); // the torso covers the forearm
+        CHECK(at(behind, overlap) == at(behind, torsoOnly));
+        // Past the torso the forearm shows, dimmer than when it was in front.
+        const cv::Point pastTorso(200, 115);
+        CHECK(at(behind, pastTorso) + 30 < at(front, pastTorso));
+
+        CHECK(maskDepthShade(Pose{}).empty());
     }
 
     if (failures == 0)

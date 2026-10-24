@@ -89,6 +89,7 @@ void VideoPlayer::seek(double seconds)
 {
     if (!isOpen())
         return;
+    ++seekCount_;
     currentTime_ = std::clamp(seconds, 0.0, duration());
     showFrame(frameForTime(currentTime_, fps_, frameCount_));
 }
@@ -98,6 +99,7 @@ void VideoPlayer::stepFrames(int n)
     if (!isOpen())
         return;
     pause();
+    ++seekCount_;
     const int frame = std::clamp(currentFrame_ + n, 0, frameCount_ - 1);
     currentTime_ = frame / fps_;
     showFrame(frame);

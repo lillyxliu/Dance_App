@@ -34,6 +34,9 @@ public:
     double fps() const { return fps_; }
     int currentFrame() const { return currentFrame_; }
     int frameCount() const { return frameCount_; }
+    // Counts jumps: seeks, frame steps and loop restarts. While it stays the same, the frame shown
+    // has only moved by playing.
+    int seekCount() const { return seekCount_; }
     const std::string& path() const { return path_; }
 
     const sf::Texture& texture() const { return texture_; }
@@ -56,6 +59,7 @@ private:
     double fps_ = 30.0;
     int frameCount_ = 0;
     int currentFrame_ = -1; // index of the frame currently in the texture
+    int seekCount_ = 0;
     double currentTime_ = 0.0;
     bool playing_ = false;
     bool looping_ = false;

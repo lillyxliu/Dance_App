@@ -8,11 +8,13 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 
 namespace
 {
+// Sizes at the default height; a taller timeline scales them up.
 constexpr float kRulerHeight = 20.f;
 constexpr float kMarkerRadius = 6.f;
 constexpr float kMarkerHitX = 7.f;
@@ -60,6 +62,18 @@ void drawTimeline(VideoPlayer& player, BeatTimeline& beats, const PoseCache& pos
     ImGuiIO& io = ImGui::GetIO();
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
+    // A taller timeline draws everything bigger. Text grows in whole steps: the UI font is a pixel
+    // font, which only stays crisp at whole multiples of its size.
+    const float scale = std::max(1.f, height / kTimelineDefaultHeight);
+    const float textScale = std::round(scale);
+    ImFont* font = ImGui::GetFont();
+    const float fontSize = ImGui::GetFontSize() * textScale;
+    const auto drawText = [&](ImVec2 pos, ImU32 color, const char* text) {
+        dl->AddText(font, fontSize, pos, color, text);
+    };
+    const float rulerHeight = kRulerHeight * scale;
+    const float markerRadius = kMarkerRadius * scale;
+
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const float width = std::max(ImGui::GetContentRegionAvail().x, 50.f);
     const ImVec2 end(origin.x + width, origin.y + height);
@@ -106,14 +120,14 @@ void drawTimeline(VideoPlayer& player, BeatTimeline& beats, const PoseCache& pos
 
     // ---- Hit testing ----
     const auto& keyframes = beats.keyframes();
-    const float trackTop = origin.y + kRulerHeight;
-    const float markerY = trackTop + (height - kRulerHeight) * 0.6f;
+    const float trackTop = origin.y + rulerHeight;
+    const float markerY = trackTop + (height - rulerHeight) * 0.6f;
     const double mouseTime = std::clamp(xToTime(io.MousePos.x), 0.0, duration);
 
     int hoveredKeyframe = -1;
-    if (hovered && view.drag == TimelineView::Drag::None && std::abs(io.MousePos.y - markerY) <= kMarkerHitY)
+    if (hovered && view.drag == TimelineView::Drag::None && std::abs(io.MousePos.y - markerY) <= kMarkerHitY * scale)
     {
-        float best = kMarkerHitX;
+        float best = kMarkerHitX * scale;
         for (int i = 0; i < static_cast<int>(keyframes.size()); ++i)
         {
             const float d = std::abs(timeToX(keyframes[i].time) - io.MousePos.x);
@@ -174,60 +188,61 @@ void drawTimeline(VideoPlayer& player, BeatTimeline& beats, const PoseCache& pos
     dl->AddRectFilled(origin, {end.x, trackTop}, kRulerBackground);
 
     // Time ruler
-    const double step = rulerStep(view.pixelsPerSecond, 70.f);
+    const double step = rulerStep(view.pixelsPerSecond, 70.f * textScale);
     for (double t = std::floor(view.viewStart / step) * step; t <= view.viewStart + visibleSeconds(); t += step)
     {
         const float x = timeToX(t);
-        dl->AddLine({x, trackTop - 6.f}, {x, trackTop}, kRulerTick);
-        dl->AddText({x + 3.f, origin.y + 2.f}, kTextDim, formatTime(t).c_str());
+        dl->AddLine({x, trackTop - 6.f * scale}, {x, trackTop}, kRulerTick);
+        drawText({x + 3.f * scale, origin.y + 2.f * scale}, kTextDim, formatTime(t).c_str());
     }
 
     // Beat lines, keyframe markers and count labels
     const int current = beats.keyframeAt(player.currentTime());
     const float pixelsPerBeat = static_cast<float>(beats.beatInterval() * view.pixelsPerSecond);
-    const bool showCounts = pixelsPerBeat >= 14.f;
+    const bool showCounts = pixelsPerBeat >= 14.f * textScale;
     char label[32];
 
     for (int i = 0; i < static_cast<int>(keyframes.size()); ++i)
     {
         const Keyframe& k = keyframes[i];
         const float x = timeToX(k.time);
-        if (x < origin.x - 40.f || x > end.x + 40.f)
+        if (x < origin.x - 40.f * textScale || x > end.x + 40.f * textScale)
             continue;
 
         const int count = BeatTimeline::countInEight(k.beat);
         const bool downbeat = count == 1;
         dl->AddLine({x, trackTop}, {x, end.y}, downbeat ? kDownbeatLine : kBeatLine);
 
-        if (downbeat && pixelsPerBeat * BeatTimeline::kBeatsPerCount >= 50.f)
+        if (downbeat && pixelsPerBeat * BeatTimeline::kBeatsPerCount >= 50.f * textScale)
         {
             std::snprintf(label, sizeof(label), "8ct %d", BeatTimeline::eightCount(k.beat));
-            dl->AddText({x + 3.f, trackTop + 2.f}, kText, label);
+            drawText({x + 3.f * scale, trackTop + 2.f * scale}, kText, label);
         }
 
         ImU32 color = i == 0 ? kMarkerStart : k.moved ? kMarkerMoved : kMarker;
         if (i == current)
             color = kMarkerCurrent;
         const bool highlighted = i == hoveredKeyframe || i == view.dragKeyframe;
-        drawDiamond(dl, {x, markerY}, highlighted ? kMarkerRadius + 2.f : kMarkerRadius, color);
+        drawDiamond(dl, {x, markerY}, highlighted ? markerRadius + 2.f * scale : markerRadius, color);
 
         // Pose status above the marker: green = found, red = no dancer found, none = not run yet.
         if (const Pose* pose = poses.find(frameForTime(k.time, fps, player.frameCount())))
-            dl->AddCircleFilled({x, markerY - kMarkerRadius - 5.f}, kPoseDotRadius,
+            dl->AddCircleFilled({x, markerY - markerRadius - 5.f * scale}, kPoseDotRadius * scale,
                                 pose->detected ? kPoseFound : kPoseMissing);
 
         if (showCounts)
         {
             std::snprintf(label, sizeof(label), "%d", count);
-            const float w = ImGui::CalcTextSize(label).x;
-            dl->AddText({x - w / 2.f, markerY + kMarkerRadius + 3.f}, downbeat ? kText : kTextDim, label);
+            const float w = font->CalcTextSizeA(fontSize, FLT_MAX, 0.f, label).x;
+            drawText({x - w / 2.f, markerY + markerRadius + 3.f * scale}, downbeat ? kText : kTextDim, label);
         }
     }
 
     // Playhead
     const float px = timeToX(player.currentTime());
-    dl->AddLine({px, origin.y}, {px, end.y}, kPlayhead, 2.f);
-    dl->AddTriangleFilled({px - 6.f, origin.y}, {px + 6.f, origin.y}, {px, origin.y + 8.f}, kPlayhead);
+    dl->AddLine({px, origin.y}, {px, end.y}, kPlayhead, 2.f * scale);
+    dl->AddTriangleFilled({px - 6.f * scale, origin.y}, {px + 6.f * scale, origin.y}, {px, origin.y + 8.f * scale},
+                          kPlayhead);
 
     dl->PopClipRect();
 

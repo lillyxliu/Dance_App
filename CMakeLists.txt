@@ -49,6 +49,9 @@ add_executable(Dance_App
     src/PoseEstimator.cpp
     src/PoseExtractor.cpp
     src/PoseOverlay.cpp
+    src/MaskDepth.cpp
+    src/Mp4Writer.cpp
+    src/ScreenRecorder.cpp
 )
 
 target_include_directories(Dance_App PRIVATE src)
@@ -116,11 +119,22 @@ add_executable(PoseMathTests
     tests/PoseMathTests.cpp
     src/BlazePoseMath.cpp
     src/BeatTimeline.cpp
+    src/MaskDepth.cpp
 )
 target_include_directories(PoseMathTests PRIVATE src)
 target_link_libraries(PoseMathTests PRIVATE ${OpenCV_LIBS})
 copy_runtime_dlls(PoseMathTests)
 add_test(NAME PoseMathTests COMMAND PoseMathTests)
+
+# Encodes a few frames with OpenCV's FFmpeg backend and reads them back.
+add_executable(Mp4WriterTests
+    tests/Mp4WriterTests.cpp
+    src/Mp4Writer.cpp
+)
+target_include_directories(Mp4WriterTests PRIVATE src)
+target_link_libraries(Mp4WriterTests PRIVATE ${OpenCV_LIBS})
+copy_runtime_dlls(Mp4WriterTests)
+add_test(NAME Mp4WriterTests COMMAND Mp4WriterTests)
 
 # Runs the real models on the sample video; reports "skipped" if either is missing.
 add_executable(PoseEstimatorTests
