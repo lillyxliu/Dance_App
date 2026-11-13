@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -135,6 +136,87 @@ int main(int argc, char* argv[])
         const Pose previous = estimator.estimate(frame);
         const Pose none = estimator.estimate(cv::Mat::zeros(frame.size(), frame.type()), &previous);
         CHECK(!none.detected);
+    }
+
+    // ---- Following one dancer through consecutive frames ----
+    {
+        std::vector<cv::Mat> frames;
+        capture.set(cv::CAP_PROP_POS_FRAMES, frameCount / 2);
+        for (cv::Mat frame; frames.size() < 12 && capture.read(frame);)
+            frames.push_back(frame.clone());
+        CHECK(frames.size() == 12);
+
+        const auto hips = [](const Pose& p) {
+            return cv::Point2f((p.landmarks[LeftHip].x + p.landmarks[RightHip].x) / 2.f,
+                               (p.landmarks[LeftHip].y + p.landmarks[RightHip].y) / 2.f);
+        };
+
+        // Alone in the frame: found on every frame, moving smoothly.
+        {
+            TrackState state;
+            cv::Point2f previous;
+            double ms = 0.0;
+            for (std::size_t i = 0; i < frames.size(); ++i)
+            {
+                const auto start = std::chrono::steady_clock::now();
+                const Pose pose = estimator.track(frames[i], state);
+                ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                CHECK(pose.detected && pose.tracked);
+                CHECK(state.lostFrames == 0);
+                if (i > 0)
+                    CHECK(cv::norm(hips(pose) - previous) < 0.1);
+                previous = hips(pose);
+            }
+            std::printf("tracking: %.0f ms per frame\n", ms / frames.size());
+        }
+
+        // A group: each frame beside its mirror image. Whichever dancer is picked is the one followed,
+        // on every frame, and the other one never is.
+        std::vector<cv::Mat> group;
+        for (const cv::Mat& frame : frames)
+        {
+            cv::Mat mirrored, both;
+            cv::flip(frame, mirrored, 1);
+            cv::hconcat(frame, mirrored, both);
+            group.push_back(both);
+        }
+        for (const float side : {0.25f, 0.75f})
+        {
+            TrackState state;
+            state.pick = cv::Point2f(side, 0.5f);
+            for (const cv::Mat& frame : group)
+            {
+                const Pose pose = estimator.track(frame, state);
+                CHECK(pose.detected);
+                if (pose.detected)
+                    CHECK(side < 0.5f ? hips(pose).x < 0.5f : hips(pose).x > 0.5f);
+            }
+        }
+        // Nobody picked: the most confident person is taken and then kept, never swapped for the other.
+        {
+            TrackState state;
+            bool leftSide = false;
+            for (std::size_t i = 0; i < group.size(); ++i)
+            {
+                const Pose pose = estimator.track(group[i], state);
+                CHECK(pose.detected);
+                if (!pose.detected)
+                    continue;
+                if (i == 0)
+                    leftSide = hips(pose).x < 0.5f;
+                CHECK((hips(pose).x < 0.5f) == leftSide);
+            }
+        }
+
+        // The dancer leaves: nothing is found, and they're not mistaken for anyone else. When they
+        // return where they were, they're found again.
+        {
+            TrackState state;
+            CHECK(estimator.track(frames[0], state).detected);
+            const Pose gone = estimator.track(cv::Mat::zeros(frames[0].size(), frames[0].type()), state);
+            CHECK(!gone.detected && gone.tracked && state.lostFrames == 1);
+            CHECK(estimator.track(frames[1], state).detected && state.lostFrames == 0);
+        }
     }
 
     if (failures == 0)

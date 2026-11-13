@@ -19,6 +19,16 @@ inline std::string formatTime(double seconds, bool millis = false)
     return buf;
 }
 
+// A run of video frames, first to last inclusive. Empty when last < first.
+struct FrameSpan
+{
+    int first = 0;
+    int last = -1;
+
+    int size() const { return std::max(last - first + 1, 0); }
+    bool empty() const { return last < first; }
+};
+
 // Index of the video frame showing at `seconds`. Everything that maps a time to a frame
 // (playback, keyframes, pose lookup) goes through here so they always agree.
 inline int frameForTime(double seconds, double fps, int frameCount)

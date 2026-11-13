@@ -5,6 +5,8 @@
 #include <onnxruntime_cxx_api.h>
 #include <opencv2/imgproc.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <optional>
 #include <vector>
 
@@ -13,6 +15,12 @@ namespace
 using namespace blazepose;
 
 constexpr float kMinPresence = 0.5f;
+// How far from where a lost dancer was a detection may be to count as them, in body radii (the distance
+// from the hips to the point that sets the body's size). It grows each frame they stay lost, as they
+// can have moved further, up to a cap.
+constexpr float kMatchRadii = 1.5f;
+constexpr float kMatchRadiiPerLostFrame = 0.15f;
+constexpr float kMaxMatchRadii = 6.f;
 
 std::int64_t elementCount(const std::vector<std::int64_t>& shape)
 {
@@ -98,21 +106,37 @@ struct PoseEstimator::Impl
 
     cv::Mat input; // reused model input buffer
 
-    // The ROI around the most confident person in the frame, if any.
-    std::optional<Roi> detect(const cv::Mat& rgb)
+    // Everyone the detector finds in the frame, most confident first.
+    std::vector<Candidate> detectAll(const cv::Mat& rgb)
     {
         const Roi full = fullFrameRoi(rgb.size());
         extractCrop(rgb, full, kDetectorInputSize).convertTo(input, CV_32FC3, 1.0 / 127.5, -1.0);
         const auto out = detector.run(input, {boxesOutput, scoresOutput});
         const auto detections =
             weightedNms(decodeDetections(out[0].GetTensorData<float>(), out[1].GetTensorData<float>(), anchors));
-        if (detections.empty())
-            return std::nullopt;
 
         const cv::Matx23f toFrame = cropToFrame(full, kDetectorInputSize);
-        const Detection& best = detections.front();
-        return alignedRoi(transformPoint(toFrame, best.keypoints[0] * float(kDetectorInputSize)),
-                          transformPoint(toFrame, best.keypoints[1] * float(kDetectorInputSize)));
+        const float inputSize = static_cast<float>(kDetectorInputSize);
+        std::vector<Candidate> candidates;
+        for (const Detection& d : detections)
+        {
+            Candidate c;
+            c.box = cv::Rect2f(transformPoint(toFrame, d.box.tl() * inputSize),
+                               transformPoint(toFrame, d.box.br() * inputSize));
+            c.roi = alignedRoi(transformPoint(toFrame, d.keypoints[0] * inputSize),
+                               transformPoint(toFrame, d.keypoints[1] * inputSize));
+            candidates.push_back(c);
+        }
+        return candidates;
+    }
+
+    // The ROI around the most confident person in the frame, if any.
+    std::optional<Roi> detect(const cv::Mat& rgb)
+    {
+        const std::vector<Candidate> candidates = detectAll(rgb);
+        if (candidates.empty())
+            return std::nullopt;
+        return candidates.front().roi;
     }
 
     Pose landmarks(const cv::Mat& rgb, const Roi& roi)
@@ -212,6 +236,65 @@ Pose PoseEstimator::estimate(const cv::Mat& bgr, const Pose* previous)
         const cv::Point2f scale(static_cast<float>(rgb.cols), static_cast<float>(rgb.rows));
         const auto toPixels = [&](cv::Point2f p) { return cv::Point2f(p.x * scale.x, p.y * scale.y); };
         pose = impl_->landmarks(rgb, alignedRoi(toPixels(previous->roiHint[0]), toPixels(previous->roiHint[1])));
+    }
+    return pose;
+}
+
+Pose PoseEstimator::track(const cv::Mat& bgr, TrackState& state)
+{
+    if (!impl_ || bgr.empty())
+        return {};
+
+    cv::Mat rgb;
+    cv::cvtColor(bgr, rgb, cv::COLOR_BGR2RGB);
+    const cv::Point2f scale(static_cast<float>(rgb.cols), static_cast<float>(rgb.rows));
+    const auto toPixels = [&](cv::Point2f p) { return cv::Point2f(p.x * scale.x, p.y * scale.y); };
+
+    const bool following = state.last.detected;
+    Roi lastRoi;
+    float radius = 0.f;
+    if (following)
+    {
+        const cv::Point2f hips = toPixels(state.last.roiHint[0]), size = toPixels(state.last.roiHint[1]);
+        lastRoi = alignedRoi(hips, size);
+        radius = std::hypot(size.x - hips.x, size.y - hips.y);
+    }
+
+    Pose pose;
+    // Straight on from the previous frame: no detector, so it can't hop to another dancer.
+    if (following && state.lostFrames == 0)
+        pose = impl_->landmarks(rgb, lastRoi);
+
+    if (!pose.detected)
+    {
+        const std::vector<Candidate> candidates = impl_->detectAll(rgb);
+        int chosen = -1;
+        if (following)
+        {
+            const float radii = std::min(kMaxMatchRadii, kMatchRadii + kMatchRadiiPerLostFrame * state.lostFrames);
+            chosen = blazepose::nearestCandidate(candidates, lastRoi.center, radius * radii);
+        }
+        else if (state.pick)
+            chosen = blazepose::candidateAt(candidates, toPixels(*state.pick));
+        else if (!candidates.empty())
+            chosen = 0;
+
+        if (chosen >= 0)
+            pose = impl_->landmarks(rgb, candidates[chosen].roi);
+        else if (following && state.lostFrames > 0) // the detector missed them: look where they were
+            pose = impl_->landmarks(rgb, lastRoi);
+    }
+
+    pose.tracked = true;
+    if (pose.detected)
+    {
+        state.last = pose;
+        state.lostFrames = 0;
+        state.pick.reset();
+    }
+    else
+    {
+        ++state.lostFrames;
     }
     return pose;
 }

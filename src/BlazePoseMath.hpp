@@ -66,6 +66,22 @@ std::vector<Detection> decodeDetections(const float* rawBoxes, const float* rawS
 // Merges overlapping detections into score-weighted averages, best first.
 std::vector<Detection> weightedNms(std::vector<Detection> detections, float iouThreshold = kNmsIouThreshold);
 
+// A person the detector found, in frame pixels.
+struct Candidate
+{
+    cv::Rect2f box;
+    Roi roi; // where to run the landmark model; its center is the mid-hip
+};
+
+// The candidate whose mid-hip is nearest `from` and within `maxDistance` pixels of it, or -1 if there isn't one.
+// Following a dancer means staying with whoever is nearest where they were, not whoever is most confident.
+int nearestCandidate(const std::vector<Candidate>& candidates, cv::Point2f from, float maxDistance);
+
+// The candidate meant by a click at `point`: of those whose box holds it, the one whose box center is
+// nearest (so a click on a head picks that dancer, not a neighbor's hips); if no box does, the nearest
+// box center. -1 if there are no candidates.
+int candidateAt(const std::vector<Candidate>& candidates, cv::Point2f point);
+
 // Fills a Pose from the landmark model's raw output (kLandmarkModelPoints * 5 floats,
 // in crop pixels) for the crop taken at `roi`. Also sets roiHint for tracking.
 void decodeLandmarks(const float* raw, const Roi& roi, cv::Size frame, Pose& pose);

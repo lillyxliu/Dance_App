@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numbers>
 
 namespace blazepose
@@ -165,6 +166,46 @@ std::vector<Detection> weightedNms(std::vector<Detection> detections, float iouT
         detections = std::move(rest);
     }
     return result;
+}
+
+int nearestCandidate(const std::vector<Candidate>& candidates, cv::Point2f from, float maxDistance)
+{
+    int nearest = -1;
+    float best = maxDistance;
+    for (std::size_t i = 0; i < candidates.size(); ++i)
+    {
+        const cv::Point2f d = candidates[i].roi.center - from;
+        const float distance = std::hypot(d.x, d.y);
+        if (distance <= best)
+        {
+            best = distance;
+            nearest = static_cast<int>(i);
+        }
+    }
+    return nearest;
+}
+
+int candidateAt(const std::vector<Candidate>& candidates, cv::Point2f point)
+{
+    int inside = -1, nearest = -1;
+    float bestInside = std::numeric_limits<float>::max(), bestOverall = bestInside;
+    for (std::size_t i = 0; i < candidates.size(); ++i)
+    {
+        const cv::Rect2f& box = candidates[i].box;
+        const cv::Point2f d = box.tl() + cv::Point2f(box.width, box.height) * 0.5f - point;
+        const float distance = std::hypot(d.x, d.y);
+        if (box.contains(point) && distance < bestInside)
+        {
+            bestInside = distance;
+            inside = static_cast<int>(i);
+        }
+        if (distance < bestOverall)
+        {
+            bestOverall = distance;
+            nearest = static_cast<int>(i);
+        }
+    }
+    return inside >= 0 ? inside : nearest;
 }
 
 void decodeLandmarks(const float* raw, const Roi& roi, cv::Size frame, Pose& pose)

@@ -41,11 +41,15 @@ std::optional<std::string> openVideoFileDialog(sf::WindowHandle owner)
     return toUtf8(fileName);
 }
 
-std::optional<std::string> saveVideoFileDialog(sf::WindowHandle owner, const std::string& defaultName)
+std::optional<std::string> saveVideoFileDialog(sf::WindowHandle owner, const std::string& defaultName,
+                                               const std::string& title)
 {
     wchar_t fileName[MAX_PATH] = L"";
     if (MultiByteToWideChar(CP_UTF8, 0, defaultName.c_str(), -1, fileName, MAX_PATH) == 0)
         fileName[0] = L'\0'; // too long for the buffer: start with no name rather than a cut-off one
+    wchar_t titleText[128] = L"";
+    if (MultiByteToWideChar(CP_UTF8, 0, title.c_str(), -1, titleText, 128) == 0)
+        titleText[0] = L'\0'; // the dialog falls back to its default title
 
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -54,7 +58,7 @@ std::optional<std::string> saveVideoFileDialog(sf::WindowHandle owner, const std
     ofn.lpstrDefExt = L"mp4";
     ofn.lpstrFile = fileName;
     ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrTitle = L"Save Recording As";
+    ofn.lpstrTitle = titleText[0] ? titleText : nullptr;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
     if (!GetSaveFileNameW(&ofn))
@@ -69,7 +73,7 @@ std::optional<std::string> openVideoFileDialog(sf::WindowHandle)
     return std::nullopt; // TODO: native dialog on other platforms
 }
 
-std::optional<std::string> saveVideoFileDialog(sf::WindowHandle, const std::string&)
+std::optional<std::string> saveVideoFileDialog(sf::WindowHandle, const std::string&, const std::string&)
 {
     return std::nullopt; // TODO: native dialog on other platforms
 }

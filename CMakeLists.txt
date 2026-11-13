@@ -35,6 +35,10 @@ FetchContent_MakeAvailable(imgui-sfml)
 # ---- OpenCV (video decoding; installed via MSYS2: mingw-w64-ucrt-x86_64-opencv) ----
 find_package(OpenCV REQUIRED COMPONENTS core imgproc videoio)
 
+# ---- FFmpeg (copying the original's audio into exports; installed via MSYS2: mingw-w64-ucrt-x86_64-ffmpeg) ----
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswresample)
+
 # ---- ONNX Runtime (pose models; installed via MSYS2: mingw-w64-ucrt-x86_64-onnxruntime) ----
 find_package(onnxruntime CONFIG REQUIRED)
 
@@ -52,6 +56,10 @@ add_executable(Dance_App
     src/MaskDepth.cpp
     src/Mp4Writer.cpp
     src/ScreenRecorder.cpp
+    src/VideoExporter.cpp
+    src/AudioMux.cpp
+    src/VideoAudio.cpp
+    src/DancerCamera.cpp
 )
 
 target_include_directories(Dance_App PRIVATE src)
@@ -63,8 +71,10 @@ target_compile_definitions(Dance_App PRIVATE
 
 target_link_libraries(Dance_App PRIVATE
     SFML::Graphics
+    SFML::Audio
     ImGui-SFML::ImGui-SFML
     ${OpenCV_LIBS}
+    PkgConfig::FFMPEG
     onnxruntime::onnxruntime
 )
 
@@ -120,6 +130,7 @@ add_executable(PoseMathTests
     src/BlazePoseMath.cpp
     src/BeatTimeline.cpp
     src/MaskDepth.cpp
+    src/DancerCamera.cpp
 )
 target_include_directories(PoseMathTests PRIVATE src)
 target_link_libraries(PoseMathTests PRIVATE ${OpenCV_LIBS})
@@ -136,6 +147,35 @@ target_link_libraries(Mp4WriterTests PRIVATE ${OpenCV_LIBS})
 copy_runtime_dlls(Mp4WriterTests)
 add_test(NAME Mp4WriterTests COMMAND Mp4WriterTests)
 
+# Exports a small synthetic video with and without overlays and reads the result back. Renders with
+# OpenGL (SFML), so it needs a GPU/driver like the app does.
+add_executable(VideoExporterTests
+    tests/VideoExporterTests.cpp
+    src/VideoExporter.cpp
+    src/AudioMux.cpp
+    src/Mp4Writer.cpp
+    src/PoseOverlay.cpp
+    src/MaskDepth.cpp
+    src/BlazePoseMath.cpp
+    src/BeatTimeline.cpp
+)
+target_include_directories(VideoExporterTests PRIVATE src)
+target_compile_definitions(VideoExporterTests PRIVATE DANCE_APP_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets")
+target_link_libraries(VideoExporterTests PRIVATE SFML::Graphics ${OpenCV_LIBS} PkgConfig::FFMPEG)
+copy_runtime_dlls(VideoExporterTests)
+add_test(NAME VideoExporterTests COMMAND VideoExporterTests)
+
+# Decodes the sample video's audio track (needs no audio device).
+add_executable(VideoAudioTests
+    tests/VideoAudioTests.cpp
+    src/VideoAudio.cpp
+)
+target_include_directories(VideoAudioTests PRIVATE src)
+target_compile_definitions(VideoAudioTests PRIVATE DANCE_APP_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets")
+target_link_libraries(VideoAudioTests PRIVATE SFML::Audio ${OpenCV_LIBS} PkgConfig::FFMPEG)
+copy_runtime_dlls(VideoAudioTests)
+add_test(NAME VideoAudioTests COMMAND VideoAudioTests)
+
 # Runs the real models on the sample video; reports "skipped" if either is missing.
 add_executable(PoseEstimatorTests
     tests/PoseEstimatorTests.cpp
@@ -151,3 +191,21 @@ target_link_libraries(PoseEstimatorTests PRIVATE ${OpenCV_LIBS} opencv_imgcodecs
 copy_runtime_dlls(PoseEstimatorTests)
 add_test(NAME PoseEstimatorTests COMMAND PoseEstimatorTests)
 set_tests_properties(PoseEstimatorTests PROPERTIES SKIP_RETURN_CODE 77)
+
+# Runs the extractor's dancer-tracking job on the sample video; reports "skipped" if either is missing.
+add_executable(PoseExtractorTests
+    tests/PoseExtractorTests.cpp
+    src/PoseExtractor.cpp
+    src/PoseEstimator.cpp
+    src/BlazePoseMath.cpp
+    src/BeatTimeline.cpp
+)
+target_include_directories(PoseExtractorTests PRIVATE src)
+target_compile_definitions(PoseExtractorTests PRIVATE
+    DANCE_APP_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets"
+    DANCE_APP_MODELS_DIR="${CMAKE_SOURCE_DIR}/models"
+)
+target_link_libraries(PoseExtractorTests PRIVATE ${OpenCV_LIBS} onnxruntime::onnxruntime)
+copy_runtime_dlls(PoseExtractorTests)
+add_test(NAME PoseExtractorTests COMMAND PoseExtractorTests)
+set_tests_properties(PoseExtractorTests PROPERTIES SKIP_RETURN_CODE 77)

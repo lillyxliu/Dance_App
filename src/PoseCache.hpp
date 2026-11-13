@@ -18,12 +18,31 @@ public:
         const auto it = poses_.find(frame);
         return it == poses_.end() ? nullptr : &it->second;
     }
-    void insert(int frame, Pose pose) { poses_[frame] = std::move(pose); }
-    void clear() { poses_.clear(); }
+    void insert(int frame, Pose pose)
+    {
+        poses_[frame] = std::move(pose);
+        ++revision_;
+    }
+    void clear()
+    {
+        poses_.clear();
+        ++revision_;
+    }
+    // Calls fn(frame, pose) for every pose, in frame order.
+    template <typename Fn>
+    void forEach(Fn&& fn) const
+    {
+        for (const auto& [frame, pose] : poses_)
+            fn(frame, pose);
+    }
     std::size_t size() const { return poses_.size(); }
+    // Changes whenever a pose is added, replaced or removed, so anything worked out from the poses can
+    // tell when it's out of date.
+    unsigned revision() const { return revision_; }
 
 private:
     std::map<int, Pose> poses_;
+    unsigned revision_ = 0;
 };
 
 // Frames of keyframes that don't have a pose yet, sorted and without duplicates.
@@ -40,6 +59,41 @@ inline std::vector<int> missingKeyframeFrames(const BeatTimeline& beats, const P
     std::sort(frames.begin(), frames.end());
     frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
     return frames;
+}
+
+// The frames from the first keyframe to the last: what following a dancer has to cover. Empty if
+// there are no keyframes.
+inline FrameSpan keyframeSpan(const BeatTimeline& beats, double fps, int frameCount)
+{
+    if (beats.keyframes().empty())
+        return {};
+    return {frameForTime(beats.keyframes().front().time, fps, frameCount),
+            frameForTime(beats.keyframes().back().time, fps, frameCount)};
+}
+
+// Frames of the keyframes, sorted and without duplicates.
+inline std::vector<int> keyframeFrames(const BeatTimeline& beats, double fps, int frameCount)
+{
+    std::vector<int> frames;
+    for (const Keyframe& k : beats.keyframes())
+        frames.push_back(frameForTime(k.time, fps, frameCount));
+    std::sort(frames.begin(), frames.end());
+    frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+    return frames;
+}
+
+// How many frames of `span` haven't been through dancer tracking yet (tracking leaves a pose on
+// every frame it covers, even where it lost the dancer).
+inline int untrackedFrameCount(FrameSpan span, const PoseCache& cache)
+{
+    int count = 0;
+    for (int frame = span.first; frame <= span.last; ++frame)
+    {
+        const Pose* pose = cache.find(frame);
+        if (!pose || !pose->tracked)
+            ++count;
+    }
+    return count;
 }
 
 // Frame of the last keyframe showing at or before `frame` (what a view that holds each keyframe until

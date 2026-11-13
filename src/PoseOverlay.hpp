@@ -26,3 +26,7 @@ private:
     int frame_ = -1;
     sf::Texture texture_;
 };
+
+// The split view's mask pane: `rect` filled with black, with the mask drawn solid on it when `pose`
+// has one. Returns false when there is no mask (the pane is still cleared to black).
+bool drawMaskOnBlack(sf::RenderTarget& target, MaskOverlay& overlay, const Pose* pose, int frame, sf::FloatRect rect);

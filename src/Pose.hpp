@@ -40,6 +40,7 @@ enum PoseLandmark
 struct Pose
 {
     bool detected = false; // false when no person was found in the frame
+    bool tracked = false;  // found by following one dancer through the video, not by looking at this frame alone
     float score = 0.f;     // the model's confidence that a person is in the crop
     std::array<Landmark, kNumPoseLandmarks> landmarks{};
 

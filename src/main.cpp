@@ -1,5 +1,6 @@
 #include "AppPaths.hpp"
 #include "BeatTimeline.hpp"
+#include "DancerCamera.hpp"
 #include "FileDialog.hpp"
 #include "PoseCache.hpp"
 #include "PoseExtractor.hpp"
@@ -7,6 +8,8 @@
 #include "ScreenRecorder.hpp"
 #include "TimeFormat.hpp"
 #include "TimelineWidget.hpp"
+#include "VideoAudio.hpp"
+#include "VideoExporter.hpp"
 #include "VideoPlayer.hpp"
 
 #include <SFML/Graphics.hpp>
@@ -22,7 +25,7 @@
 namespace
 {
 // The controls panel without the timeline, which adds its own (adjustable) height.
-constexpr float kControlsBaseHeight = 142.f;
+constexpr float kControlsBaseHeight = 188.f;
 // The video keeps at least this much height however tall the timeline is made.
 constexpr float kMinVideoHeight = 120.f;
 // The grab strip above the controls that resizes the timeline.
@@ -61,22 +64,59 @@ void drawVideo(sf::RenderWindow& window, const VideoPlayer& player, sf::FloatRec
     window.draw(sprite);
 }
 
-// The split view's right pane: the mask alone, solid on black where the dancer is. `pose` is the
-// pose found on `frame`; without one (masks only exist on keyframes) `hint` is shown instead.
-void drawMaskAlone(sf::RenderWindow& window, MaskOverlay& maskOverlay, const Pose* pose, int frame,
-                   sf::FloatRect rect, const char* hint)
+void fillBlack(sf::RenderTarget& target, sf::FloatRect rect)
 {
     sf::RectangleShape background(rect.size);
     background.setPosition(rect.position);
     background.setFillColor(sf::Color::Black);
-    window.draw(background);
+    target.draw(background);
+}
 
-    if (pose && maskOverlay.draw(window, *pose, frame, rect, 1.f))
-        return;
+// Centered in `pane`, over everything drawn so far.
+void drawPaneHint(sf::FloatRect pane, const char* hint)
+{
     const ImVec2 size = ImGui::CalcTextSize(hint);
-    const ImVec2 center(rect.position.x + rect.size.x / 2.f, rect.position.y + rect.size.y / 2.f);
+    const ImVec2 center(pane.position.x + pane.size.x / 2.f, pane.position.y + pane.size.y / 2.f);
     ImGui::GetBackgroundDrawList()->AddText({center.x - size.x / 2.f, center.y - size.y / 2.f},
                                             IM_COL32(140, 140, 150, 255), hint);
+}
+
+// While it lives, drawing to `target` is cut off at the edges of `pane` (in window coordinates), so a
+// video drawn larger than its pane (zoomed in on the dancer) doesn't spill into the next one.
+class PaneClip
+{
+public:
+    PaneClip(sf::RenderTarget& target, sf::FloatRect pane) : target_(target), saved_(target.getView())
+    {
+        const sf::Vector2f size(target.getSize());
+        sf::View view(pane);
+        view.setViewport({{pane.position.x / size.x, pane.position.y / size.y},
+                          {pane.size.x / size.x, pane.size.y / size.y}});
+        target.setView(view);
+    }
+    ~PaneClip() { target_.setView(saved_); }
+    PaneClip(const PaneClip&) = delete;
+    PaneClip& operator=(const PaneClip&) = delete;
+
+private:
+    sf::RenderTarget& target_;
+    sf::View saved_;
+};
+
+// Where the video frame is drawn in `pane` while showing `frame`: centered on the tracked dancer and
+// zoomed to them when `reframe` is on (and there's a tracked pose to follow), otherwise fit to the pane.
+sf::FloatRect shownRect(const VideoPlayer& player, const PoseCache& poses, DancerCamera& camera, sf::FloatRect pane,
+                        bool reframe, int frame)
+{
+    if (reframe)
+    {
+        const cv::Size frameSize(static_cast<int>(player.frameSize().x), static_cast<int>(player.frameSize().y));
+        if (const auto center = camera.center(poses, frame, player.fps()))
+            if (const auto shot = DancerCamera::shot(frameSize, {pane.position.x, pane.position.y, pane.size.x, pane.size.y},
+                                                     *center, camera.bodyRadius(poses, frameSize)))
+                return {{shot->x, shot->y}, {shot->width, shot->height}};
+    }
+    return videoRect(player, pane);
 }
 
 // Debug aid: a circle beside the video that lights up whenever a keyframe's frame is on
@@ -169,6 +209,7 @@ int main(int argc, char* argv[])
     ImGui::GetIO().IniFilename = nullptr; // fixed layout, nothing worth saving
 
     VideoPlayer player;
+    VideoAudio videoAudio;
     BeatTimeline beats;
     TimelineView timelineView;
     TapTempo tapTempo;
@@ -182,7 +223,19 @@ int main(int argc, char* argv[])
     bool showMask = false;
     bool showSplit = false;
     bool holdSplitMask = false;
+    // What each view shows, and whether it's reframed to follow the tracked dancer. The main view's
+    // skeleton and mask are showSkeleton and showMask.
+    bool mainVideo = true;
+    bool reframeMain = false;
+    bool paneVideo = false;
+    bool paneMask = true;
+    bool paneSkeleton = false;
+    bool reframePane = false;
+    DancerCamera dancerCamera;
+    bool trackDancer = false;
+    std::optional<TrackSeed> trackPick; // the dancer clicked on, if any
     ScreenRecorder screenRecorder(static_cast<int>(kSplitGap));
+    VideoExporter videoExporter(static_cast<int>(kSplitGap));
     float timelineHeight = kTimelineDefaultHeight;
     double bpmEdit = beats.bpm();
     std::string statusMessage;
@@ -191,12 +244,16 @@ int main(int argc, char* argv[])
 
     auto loadVideo = [&](const std::string& path) {
         screenRecorder.stop();
+        videoExporter.cancel(); // it reads the old video and the poses about to be cleared
         poseExtractor.reset();
         poses.clear();
+        trackPick.reset();
         maskOverlay.invalidate();
         splitMaskOverlay.invalidate();
+        videoAudio.clear();
         if (player.open(path))
         {
+            videoAudio.load(path);
             statusMessage.clear();
             beats.reset(player.duration());
             timelineView = {};
@@ -229,10 +286,32 @@ int main(int argc, char* argv[])
             player.seek(keyframes[target].time);
     };
 
-    // Find poses for every keyframe that doesn't have one yet (in the background).
+    // The frames following a dancer has to cover: first keyframe to last, and the frame clicked on if
+    // that's outside them.
+    auto trackingSpan = [&] {
+        FrameSpan span = keyframeSpan(beats, player.fps(), player.frameCount());
+        if (trackPick)
+        {
+            span.first = span.empty() ? trackPick->frame : std::min(span.first, trackPick->frame);
+            span.last = span.empty() ? trackPick->frame : std::max(span.last, trackPick->frame);
+        }
+        return span;
+    };
+
+    // Find poses for every keyframe that doesn't have one yet (in the background); or, when following a
+    // dancer, for every frame from the first keyframe to the last.
     auto detectPoses = [&] {
-        if (!player.isOpen() || poseExtractor.isRunning())
+        // The exporter reads the poses as it renders, so they mustn't change under it.
+        if (!player.isOpen() || poseExtractor.isRunning() || videoExporter.isRunning())
             return;
+        if (trackDancer)
+        {
+            const FrameSpan span = trackingSpan();
+            if (untrackedFrameCount(span, poses) > 0)
+                poseExtractor.startTracking(player.path(), span, trackPick,
+                                            keyframeFrames(beats, player.fps(), player.frameCount()));
+            return;
+        }
         auto frames = missingKeyframeFrames(beats, poses, player.fps(), player.frameCount());
         if (!frames.empty())
             poseExtractor.start(player.path(), std::move(frames));
@@ -247,9 +326,23 @@ int main(int argc, char* argv[])
         }
         if (!player.isOpen())
             return;
-        if (auto path = saveVideoFileDialog(window.getNativeHandle(), fileStem(player.path()) + " - pose.mp4"))
+        if (auto path = saveVideoFileDialog(window.getNativeHandle(), fileStem(player.path()) + " - pose.mp4",
+                                            "Save Recording As"))
             screenRecorder.start(*path);
         deltaClock.restart(); // the dialog blocks the app; don't let playback jump ahead by however long it was open
+    };
+
+    // Asks where to save, then renders the whole video with the overlays currently switched on.
+    auto exportVideo = [&] {
+        if (!player.isOpen() || videoExporter.isBusy() || poseExtractor.isRunning())
+            return;
+        if (auto path = saveVideoFileDialog(window.getNativeHandle(), fileStem(player.path()) + " - export.mp4",
+                                            "Export Video As"))
+        {
+            const VideoExporter::View view{showSkeleton, showMask, showSplit, holdSplitMask};
+            videoExporter.start(player.path(), *path, view, beats); // a failure shows in the export row
+        }
+        deltaClock.restart();
     };
 
     if (argc > 1)
@@ -315,7 +408,9 @@ int main(int argc, char* argv[])
         const sf::Time dt = deltaClock.restart();
         ImGui::SFML::Update(window, dt);
         player.update(dt.asSeconds());
+        videoAudio.update(player);
         poseExtractor.drainResults(poses);
+        videoExporter.update(poses);
 
         const sf::Vector2f windowSize(window.getSize());
         // The controls fill the bottom of the window, as tall as the timeline needs; the video gets the rest.
@@ -350,6 +445,10 @@ int main(int argc, char* argv[])
             bool loop = player.isLooping();
             if (ImGui::Checkbox("Loop", &loop))
                 player.setLooping(loop);
+            ImGui::SameLine();
+            bool muted = videoAudio.isMuted();
+            if (ImGui::Checkbox("Mute", &muted))
+                videoAudio.setMuted(muted);
 
             ImGui::SameLine();
             const bool recording = screenRecorder.isRecording();
@@ -470,9 +569,18 @@ int main(int argc, char* argv[])
                                 beats.movedCount());
 
             // Row 3: poses
-            const int keyframeCount = static_cast<int>(beats.keyframes().size());
+            const FrameSpan span = trackingSpan();
+            // What's left to find: frames of the span when following a dancer, otherwise keyframes.
+            const int needed = trackDancer ? span.size() : static_cast<int>(beats.keyframes().size());
             const int missing =
-                static_cast<int>(missingKeyframeFrames(beats, poses, player.fps(), player.frameCount()).size());
+                trackDancer ? untrackedFrameCount(span, poses)
+                            : static_cast<int>(missingKeyframeFrames(beats, poses, player.fps(), player.frameCount()).size());
+            ImGui::Checkbox("Track dancer", &trackDancer);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Follow one dancer through every frame (so they're followed as they move, and in a\n"
+                                  "group). Click a dancer in the video to pick who; otherwise the first person found.\n"
+                                  "Detecting poses takes longer.");
+            ImGui::SameLine();
             if (poseExtractor.isRunning())
             {
                 const int done = poseExtractor.done(), total = poseExtractor.total();
@@ -486,21 +594,20 @@ int main(int argc, char* argv[])
             else
             {
                 char label[64];
-                std::snprintf(label, sizeof(label), "Detect poses for %d keyframes (P)###detect", missing);
-                ImGui::BeginDisabled(missing == 0);
-                if (ImGui::Button(missing > 0 ? label : "All keyframes have poses###detect"))
+                if (trackDancer)
+                    std::snprintf(label, sizeof(label), "Track dancer in %d frames (P)###detect", missing);
+                else
+                    std::snprintf(label, sizeof(label), "Detect poses for %d keyframes (P)###detect", missing);
+                ImGui::BeginDisabled(missing == 0 || videoExporter.isRunning());
+                if (ImGui::Button(missing > 0 ? label : trackDancer ? "Dancer tracked###detect"
+                                                                    : "All keyframes have poses###detect"))
                     detectPoses();
                 ImGui::EndDisabled();
             }
             ImGui::SameLine(0.f, 20.f);
-            ImGui::TextDisabled("%d / %d keyframes have poses", keyframeCount - missing, keyframeCount);
+            ImGui::TextDisabled(trackDancer ? "%d / %d frames tracked" : "%d / %d keyframes have poses", needed - missing,
+                                needed);
             ImGui::SameLine(0.f, 20.f);
-            ImGui::Checkbox("Skeleton (O)", &showSkeleton);
-            ImGui::SameLine();
-            ImGui::Checkbox("Mask", &showMask);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Tint the dancer using the pose model's segmentation (closer limbs are brighter)");
-            ImGui::SameLine();
             ImGui::Checkbox("Split view (M)", &showSplit);
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Show the video on the left and only the pose model's segmentation mask on the right");
@@ -516,7 +623,81 @@ int main(int argc, char* argv[])
                 ImGui::TextColored({1.f, 0.4f, 0.4f, 1.f}, "%s", error.c_str());
             }
 
-            // Row 4: timeline
+            // Row 4: what each view shows. Reframe keeps the tracked dancer in the middle of the view, so
+            // only their movement is seen (Video off and Skeleton on shows just the poses).
+            const char* reframeTip = "Follow the tracked dancer: keep them in the middle of the view and zoomed to them, so\n"
+                                     "their own movement is what you see, not their travel across the stage or formation.\n"
+                                     "Needs Track dancer's poses. Recordings include it; exports don't yet.";
+            ImGui::TextUnformatted("Main view:");
+            ImGui::SameLine();
+            ImGui::Checkbox("Video##main", &mainVideo);
+            ImGui::SameLine();
+            ImGui::Checkbox("Skeleton (O)##main", &showSkeleton);
+            ImGui::SameLine();
+            ImGui::Checkbox("Mask##main", &showMask);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Tint the dancer using the pose model's segmentation (closer limbs are brighter)");
+            ImGui::SameLine();
+            ImGui::Checkbox("Reframe##main", &reframeMain);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", reframeTip);
+            ImGui::SameLine(0.f, 28.f);
+            ImGui::BeginDisabled(!showSplit);
+            ImGui::TextUnformatted("Split pane:");
+            ImGui::SameLine();
+            ImGui::Checkbox("Video##pane", &paneVideo);
+            ImGui::SameLine();
+            ImGui::Checkbox("Mask##pane", &paneMask);
+            ImGui::SameLine();
+            ImGui::Checkbox("Skeleton##pane", &paneSkeleton);
+            ImGui::SameLine();
+            ImGui::Checkbox("Reframe##pane", &reframePane);
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", reframeTip);
+
+            // Row 5: export (the whole video, rendered offline; separate from recording)
+            if (videoExporter.isRunning())
+            {
+                const int done = videoExporter.done(), total = videoExporter.total();
+                char progress[48];
+                std::snprintf(progress, sizeof(progress), "Exporting %d / %d", done, total);
+                ImGui::ProgressBar(total > 0 ? static_cast<float>(done) / total : 0.f, {260.f, 0.f}, progress);
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel##export"))
+                    videoExporter.cancel();
+            }
+            else
+            {
+                ImGui::BeginDisabled(videoExporter.isBusy() || poseExtractor.isRunning());
+                if (ImGui::Button("Export video..."))
+                    exportVideo();
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("Render the whole video to an MP4 as fast as possible, with the skeleton, mask and\n"
+                                      "split view as currently set, and the original's audio. No need to play it, and it\n"
+                                      "doesn't touch the playback or recording.");
+                ImGui::SameLine();
+                if (videoExporter.isBusy())
+                    ImGui::TextDisabled("Finishing export...");
+                else if (videoExporter.completed())
+                {
+                    ImGui::TextDisabled("Export saved");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("%s", videoExporter.outputPath().c_str());
+                    if (!videoExporter.warning().empty())
+                    {
+                        ImGui::SameLine(0.f, 12.f);
+                        ImGui::TextColored({1.f, 0.75f, 0.35f, 1.f}, "%s", videoExporter.warning().c_str());
+                    }
+                }
+                else if (!videoExporter.error().empty())
+                    ImGui::TextColored({1.f, 0.4f, 0.4f, 1.f}, "%s", videoExporter.error().c_str());
+                else if (poseExtractor.isRunning())
+                    ImGui::TextDisabled("Wait for pose detection to finish");
+            }
+
+            // Row 6: timeline
             drawTimeline(player, beats, poses, timelineView, timelineHeight);
             ImGui::TextDisabled("Click/drag: scrub   Drag marker: move keyframe (start beat moves the grid)   "
                                 "Right-click marker: options   Wheel: zoom   Shift+Wheel: pan   "
@@ -573,35 +754,80 @@ int main(int argc, char* argv[])
             const sf::FloatRect videoArea({0.f, 0.f}, {windowSize.x, controlsTop});
             const float paneWidth = showSplit ? (videoArea.size.x - kSplitGap) / 2.f : videoArea.size.x;
             const sf::FloatRect leftPane({0.f, 0.f}, {paneWidth, videoArea.size.y});
-            const sf::FloatRect video = videoRect(player, leftPane);
-            drawVideo(window, player, video);
-            const Pose* pose = poses.find(player.currentFrame());
-            if (pose)
+            const int currentFrame = player.currentFrame();
+            // Where the frame is drawn in the main view (zoomed in on the dancer when reframed).
+            const sf::FloatRect video = shownRect(player, poses, dancerCamera, leftPane, reframeMain, currentFrame);
+
+            // Clicking a dancer picks who to follow. Their poses so far were of someone else, so start over.
+            if (trackDancer && !ImGui::GetIO().WantCaptureMouse && !videoExporter.isRunning() &&
+                ImGui::IsMouseClicked(ImGuiMouseButton_Left))
             {
-                if (showMask)
-                    maskOverlay.draw(window, *pose, player.currentFrame(), video, MaskOverlay::kTintOpacity);
-                if (showSkeleton)
-                    drawSkeleton(window, *pose, video);
+                const ImVec2 mouse = ImGui::GetIO().MousePos;
+                if (leftPane.contains({mouse.x, mouse.y}) && video.contains({mouse.x, mouse.y}))
+                {
+                    trackPick = TrackSeed{player.currentFrame(),
+                                          {(mouse.x - video.position.x) / video.size.x,
+                                           (mouse.y - video.position.y) / video.size.y}};
+                    poseExtractor.reset();
+                    poses.clear();
+                    maskOverlay.invalidate();
+                    splitMaskOverlay.invalidate();
+                    detectPoses();
+                }
             }
-            std::vector<sf::FloatRect> panes{video};
+            const Pose* pose = poses.find(currentFrame);
+            {
+                PaneClip clip(window, leftPane);
+                if (reframeMain || !mainVideo)
+                    fillBlack(window, leftPane);
+                if (mainVideo)
+                    drawVideo(window, player, video);
+                if (pose)
+                {
+                    if (showMask)
+                        maskOverlay.draw(window, *pose, currentFrame, video, MaskOverlay::kTintOpacity);
+                    if (showSkeleton)
+                        drawSkeleton(window, *pose, video);
+                }
+            }
+            // A reframed view is recorded whole, as its pane; otherwise as the video's area within it.
+            const bool recordWholePanes = reframeMain || reframePane;
+            std::vector<sf::FloatRect> panes{recordWholePanes ? leftPane : video};
             if (showSplit)
             {
                 // Holding keeps the last keyframe's mask up until the next keyframe. The video side never holds.
                 const int maskFrame =
-                    holdSplitMask ? heldKeyframeFrame(beats, player.currentFrame(), player.fps(), player.frameCount())
-                                  : player.currentFrame();
+                    holdSplitMask ? heldKeyframeFrame(beats, currentFrame, player.fps(), player.frameCount())
+                                  : currentFrame;
                 const sf::FloatRect rightPane({paneWidth + kSplitGap, 0.f}, {paneWidth, videoArea.size.y});
-                const sf::FloatRect mask = videoRect(player, rightPane);
-                drawMaskAlone(window, splitMaskOverlay, poses.find(maskFrame), maskFrame, mask,
-                              holdSplitMask ? "No mask for this keyframe yet" : "No mask on this frame");
-                panes.push_back(mask);
+                const sf::FloatRect paneShot = shownRect(player, poses, dancerCamera, rightPane, reframePane, currentFrame);
+                // A held mask is placed by where the camera was on its own frame, so it stays centered.
+                const sf::FloatRect maskShot =
+                    maskFrame == currentFrame ? paneShot
+                                              : shownRect(player, poses, dancerCamera, rightPane, reframePane, maskFrame);
+                const Pose* maskPose = poses.find(maskFrame);
+                bool maskDrawn = false;
+                {
+                    PaneClip clip(window, rightPane);
+                    fillBlack(window, rightPane);
+                    if (paneVideo)
+                        drawVideo(window, player, paneShot);
+                    if (paneMask && maskPose)
+                        maskDrawn = splitMaskOverlay.draw(window, *maskPose, maskFrame, maskShot,
+                                                          paneVideo ? MaskOverlay::kTintOpacity : 1.f);
+                    if (paneSkeleton && pose)
+                        drawSkeleton(window, *pose, paneShot);
+                }
+                if (paneMask && !maskDrawn)
+                    drawPaneHint(rightPane, holdSplitMask ? "No mask for this keyframe yet" : "No mask on this frame");
+                panes.push_back(recordWholePanes ? rightPane : videoRect(player, rightPane));
             }
             // Before ImGui renders, so the recording only has the panes (no UI, hints or flash).
             if (!screenRecorder.capture(window, panes, player))
                 statusMessage = "Could not create the recording file. Is it open in another program?";
             keyframeFlash.update(player, beats, dt.asSeconds());
             if (showKeyframeFlash)
-                keyframeFlash.draw(ImGui::GetBackgroundDrawList(), video, leftPane);
+                keyframeFlash.draw(ImGui::GetBackgroundDrawList(), reframeMain ? leftPane : video, leftPane);
         }
         ImGui::SFML::Render(window);
         window.display();

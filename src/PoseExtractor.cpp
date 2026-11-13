@@ -4,6 +4,7 @@
 
 #include <opencv2/videoio.hpp>
 
+#include <algorithm>
 #include <exception>
 #include <optional>
 
@@ -32,6 +33,22 @@ void PoseExtractor::start(const std::string& videoPath, std::vector<int> frames)
     running_ = true;
     worker_ = std::jthread([this, videoPath, frames = std::move(frames)](std::stop_token stop) mutable {
         run(stop, std::move(videoPath), std::move(frames));
+    });
+}
+
+void PoseExtractor::startTracking(const std::string& videoPath, FrameSpan span, std::optional<TrackSeed> seed,
+                                  std::vector<int> keyframes)
+{
+    cancel();
+    {
+        std::lock_guard lock(mutex_);
+        error_.clear();
+    }
+    done_ = 0;
+    total_ = span.size();
+    running_ = true;
+    worker_ = std::jthread([this, videoPath, span, seed, keyframes = std::move(keyframes)](std::stop_token stop) mutable {
+        runTracking(stop, std::move(videoPath), span, seed, std::move(keyframes));
     });
 }
 
@@ -73,22 +90,98 @@ void PoseExtractor::fail(std::string message)
     error_ = std::move(message);
 }
 
-void PoseExtractor::run(std::stop_token stop, std::string videoPath, std::vector<int> frames)
+bool PoseExtractor::prepare(const std::string& videoPath, cv::VideoCapture& capture)
+{
+    std::string loadError;
+    if (!estimator_.isLoaded() && !estimator_.load(modelsDir_, loadError))
+    {
+        fail(loadError);
+        return false;
+    }
+    if (!capture.open(videoPath, cv::CAP_FFMPEG))
+    {
+        fail("Pose detection could not open the video");
+        return false;
+    }
+    return true;
+}
+
+void PoseExtractor::runTracking(std::stop_token stop, std::string videoPath, FrameSpan span,
+                                std::optional<TrackSeed> seed, std::vector<int> keyframes)
 {
     try
     {
-        std::string loadError;
-        if (!estimator_.isLoaded() && !estimator_.load(modelsDir_, loadError))
+        cv::VideoCapture capture;
+        if (span.empty() || !prepare(videoPath, capture))
         {
-            fail(loadError);
             running_ = false;
             return;
         }
 
-        cv::VideoCapture capture(videoPath, cv::CAP_FFMPEG);
-        if (!capture.isOpened())
+        const auto emit = [&](int frame, Pose pose) {
+            pose.tracked = true;
+            if (!std::binary_search(keyframes.begin(), keyframes.end(), frame))
+                pose.mask.release();
+            {
+                std::lock_guard lock(mutex_);
+                results_.emplace_back(frame, std::move(pose));
+            }
+            ++done_;
+        };
+
+        // Forward from the seed (or the start of the span) to its end.
+        const int anchor = seed ? std::clamp(seed->frame, span.first, span.last) : span.first;
+        TrackState forward;
+        if (seed)
+            forward.pick = seed->point;
+        Pose anchorPose;
+        cv::Mat frame;
+        capture.set(cv::CAP_PROP_POS_FRAMES, anchor);
+        for (int f = anchor; f <= span.last && !stop.stop_requested(); ++f)
         {
-            fail("Pose detection could not open the video");
+            if (!capture.read(frame))
+                break; // the stream ended earlier than the reported frame count
+            Pose pose = estimator_.track(frame, forward);
+            if (f == anchor)
+                anchorPose = pose;
+            emit(f, std::move(pose));
+        }
+
+        // Then back from the seed to the start. Frames can only be decoded forward, so this goes through
+        // the video a short chunk at a time, last frame of the chunk first.
+        constexpr int kChunkFrames = 16;
+        TrackState backward;
+        if (anchorPose.detected)
+            backward.last = anchorPose;
+        else if (seed)
+            backward.pick = seed->point;
+        std::vector<cv::Mat> chunk;
+        for (int end = anchor - 1; end >= span.first && !stop.stop_requested();)
+        {
+            const int begin = std::max(span.first, end - kChunkFrames + 1);
+            capture.set(cv::CAP_PROP_POS_FRAMES, begin);
+            chunk.clear();
+            for (int f = begin; f <= end && capture.read(frame); ++f)
+                chunk.push_back(frame.clone());
+            for (int i = static_cast<int>(chunk.size()) - 1; i >= 0 && !stop.stop_requested(); --i)
+                emit(begin + i, estimator_.track(chunk[i], backward));
+            end = begin - 1;
+        }
+    }
+    catch (const std::exception& e)
+    {
+        fail(std::string("Pose detection failed: ") + e.what());
+    }
+    running_ = false;
+}
+
+void PoseExtractor::run(std::stop_token stop, std::string videoPath, std::vector<int> frames)
+{
+    try
+    {
+        cv::VideoCapture capture;
+        if (!prepare(videoPath, capture))
+        {
             running_ = false;
             return;
         }

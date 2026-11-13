@@ -1,5 +1,6 @@
 // Tests for the BlazePose geometry/decoding, the pose cache and the mask's depth shading. No models needed.
 #include "BlazePoseMath.hpp"
+#include "DancerCamera.hpp"
 #include "MaskDepth.hpp"
 #include "PoseCache.hpp"
 #include "TimeFormat.hpp"
@@ -175,6 +176,125 @@ int main()
         CHECK((missingKeyframeFrames(beats, cache, 30.0, 60) == std::vector<int>{30, 45}));
         // At a very low frame rate two keyframes share a frame; it's listed once.
         CHECK((missingKeyframeFrames(beats, PoseCache{}, 1.0, 2) == std::vector<int>{0, 1}));
+    }
+
+    // ---- Following a dancer: the frames to cover, and which of them are done ----
+    {
+        BeatTimeline beats;
+        beats.reset(2.0); // keyframe frames 0, 15, 30, 45 at 30 fps
+        const FrameSpan span = keyframeSpan(beats, 30.0, 60);
+        CHECK(span.first == 0 && span.last == 45 && span.size() == 46);
+        CHECK((keyframeFrames(beats, 30.0, 60) == std::vector<int>{0, 15, 30, 45}));
+        CHECK(FrameSpan{}.empty() && FrameSpan{}.size() == 0);
+
+        PoseCache cache;
+        CHECK(untrackedFrameCount(span, cache) == 46);
+        Pose untracked;
+        cache.insert(0, untracked); // found by plain keyframe detection: still to be tracked
+        CHECK(untrackedFrameCount(span, cache) == 46);
+        Pose tracked;
+        tracked.tracked = true; // even a frame where the dancer was lost counts as done
+        for (int frame = 0; frame <= 20; ++frame)
+            cache.insert(frame, tracked);
+        CHECK(untrackedFrameCount(span, cache) == 25);
+        CHECK(untrackedFrameCount({}, cache) == 0);
+    }
+
+    // ---- Following a dancer: which person the detector found is meant ----
+    {
+        // Three dancers 100 px apart, boxes 80 wide and 200 tall, mid-hips at their centers.
+        std::vector<Candidate> group;
+        for (int i = 0; i < 3; ++i)
+        {
+            Candidate c;
+            c.box = cv::Rect2f(100.f * i, 0.f, 80.f, 200.f);
+            c.roi.center = {100.f * i + 40.f, 100.f};
+            group.push_back(c);
+        }
+        CHECK(nearestCandidate(group, {135.f, 100.f}, 50.f) == 1); // 5 px from the middle dancer's hips
+        CHECK(nearestCandidate(group, {65.f, 100.f}, 50.f) == 0);  // nearer the first than the second
+        CHECK(nearestCandidate(group, {135.f, 100.f}, 2.f) == -1); // nobody that close
+        CHECK(nearestCandidate({}, {0.f, 0.f}, 1e6f) == -1);
+
+        CHECK(candidateAt(group, {240.f, 10.f}) == 2);   // on the third dancer's head
+        CHECK(candidateAt(group, {10.f, 190.f}) == 0);   // at the first one's feet
+        CHECK(candidateAt(group, {85.f, 100.f}) == 0);   // between two boxes: the nearer center
+        CHECK(candidateAt(group, {600.f, 100.f}) == 2);  // outside every box: still the nearest
+        CHECK(candidateAt({}, {1.f, 1.f}) == -1);
+
+        // Overlapping boxes (one dancer behind another): the click goes to the box it's nearer the middle of.
+        std::vector<Candidate> overlapping(2);
+        overlapping[0].box = cv::Rect2f(0.f, 0.f, 100.f, 200.f);
+        overlapping[1].box = cv::Rect2f(60.f, 0.f, 100.f, 200.f);
+        CHECK(candidateAt(overlapping, {100.f, 100.f}) == 1); // inside both; middle of the second
+        CHECK(candidateAt(overlapping, {70.f, 100.f}) == 0);  // inside both; nearer the first's middle
+        CHECK(candidateAt(overlapping, {20.f, 100.f}) == 0);  // only the first holds it
+    }
+
+    // ---- Dancer camera: follows the tracked dancer, smoothed, and frames them at a steady size ----
+    {
+        const auto trackedPose = [](float x, float y, bool detected = true) {
+            Pose p;
+            p.tracked = true;
+            p.detected = detected;
+            p.roiHint[0] = {x, y};
+            p.roiHint[1] = {x, y - 0.2f}; // a body radius of 0.2 frame heights
+            return p;
+        };
+        DancerCamera camera;
+        PoseCache cache;
+        CHECK(!camera.center(cache, 10, 30.0));
+        CHECK(camera.bodyRadius(cache, {100, 200}) == 0.f);
+
+        // The dancer walks right at a steady pace, one hundredth of the frame per frame.
+        for (int f = 0; f <= 100; ++f)
+            cache.insert(f, trackedPose(0.2f + 0.01f * f, 0.5f));
+        const auto middle = camera.center(cache, 50, 30.0);
+        CHECK(middle && near(middle->x, 0.7f, 1e-3) && near(middle->y, 0.5f, 1e-3)); // the average of a line is its middle
+        // Looking where they were last seen when nothing is near: 30 frames past the end (inside 2 s)...
+        const auto after = camera.center(cache, 130, 30.0);
+        CHECK(after && near(after->x, 1.2f, 1e-3));
+        CHECK(!camera.center(cache, 400, 30.0)); // ...but not 300 frames past it
+        CHECK(near(camera.bodyRadius(cache, {100, 200}), 40.f, 1e-3)); // 0.2 of 200 px
+        CHECK(near(camera.bodyRadius(cache, {100, 400}), 80.f, 1e-3)); // the frame size matters
+
+        // A frame the dancer was lost on (and a pose the tracker didn't make) doesn't count.
+        PoseCache sparse;
+        sparse.insert(10, trackedPose(0.4f, 0.4f, false));
+        Pose plain = trackedPose(0.9f, 0.9f);
+        plain.tracked = false;
+        sparse.insert(11, plain);
+        CHECK(!camera.center(sparse, 10, 30.0));
+        CHECK(camera.bodyRadius(sparse, {100, 200}) == 0.f); // recomputed: the poses changed
+        sparse.insert(12, trackedPose(0.3f, 0.6f));
+        const auto lone = camera.center(sparse, 10, 30.0);
+        CHECK(lone && near(lone->x, 0.3f, 1e-3) && near(lone->y, 0.6f, 1e-3));
+
+        // A sudden move (a step to another place) is eased over about half a second either side.
+        PoseCache jump;
+        for (int f = 0; f <= 100; ++f)
+            jump.insert(f, trackedPose(f < 60 ? 0.2f : 0.8f, 0.5f));
+        const auto before = camera.center(jump, 30, 30.0), during = camera.center(jump, 59, 30.0),
+                   later = camera.center(jump, 60, 30.0), well = camera.center(jump, 90, 30.0);
+        CHECK(before && near(before->x, 0.2f, 1e-3) && well && near(well->x, 0.8f, 1e-3));
+        CHECK(during && later && during->x > 0.2f && later->x > during->x && later->x < 0.8f);
+
+        // Framing: the dancer's center lands in the middle of the pane, at a zoom that doesn't depend on where they are.
+        const cv::Rect2f pane(100.f, 50.f, 400.f, 300.f);
+        const auto left = DancerCamera::shot({100, 200}, pane, {0.3f, 0.5f}, 40.f);
+        const auto right = DancerCamera::shot({100, 200}, pane, {0.7f, 0.2f}, 40.f);
+        CHECK(left && right);
+        if (left && right)
+        {
+            const float zoom = 0.85f * 300.f / (2.f * 40.f * 1.25f); // the dancer's box fills 85% of the short side
+            CHECK(near(left->width, 100.f * zoom, 1e-2) && near(left->height, 200.f * zoom, 1e-2));
+            CHECK(near(left->width, right->width, 1e-3));
+            CHECK(near(left->x + 0.3f * left->width, 300.f, 1e-2) && near(left->y + 0.5f * left->height, 200.f, 1e-2));
+            CHECK(near(right->x + 0.7f * right->width, 300.f, 1e-2) && near(right->y + 0.2f * right->height, 200.f, 1e-2));
+        }
+        CHECK(!DancerCamera::shot({100, 200}, pane, {0.5f, 0.5f}, 0.f)); // no dancer size known
+        const auto tiny = DancerCamera::shot({100, 200}, pane, {0.5f, 0.5f}, 0.5f); // a speck isn't zoomed in forever
+        CHECK(tiny && near(tiny->width, 100.f * DancerCamera::kMaxZoom, 1e-2));
     }
 
     // ---- Held keyframe: the last keyframe's frame until the next one ----

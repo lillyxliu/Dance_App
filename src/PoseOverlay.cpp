@@ -130,3 +130,13 @@ bool MaskOverlay::draw(sf::RenderTarget& target, const Pose& pose, int frame, sf
     target.draw(sprite);
     return true;
 }
+
+bool drawMaskOnBlack(sf::RenderTarget& target, MaskOverlay& overlay, const Pose* pose, int frame, sf::FloatRect rect)
+{
+    sf::RectangleShape background(rect.size);
+    background.setPosition(rect.position);
+    background.setFillColor(sf::Color::Black);
+    target.draw(background);
+
+    return pose && overlay.draw(target, *pose, frame, rect, 1.f);
+}
