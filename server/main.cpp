@@ -1,0 +1,187 @@
+// HTTP front end for the exporter. Routes match the web page (web/app.js) and the local stand-in
+// (server_stub/stub_server.py), so the page works against either one.
+//
+// Environment variables:
+//   PORT            port to listen on (default 8080; Cloud Run sets this)
+//   DANCE_API_KEY   key the page must send in X-API-Key (default "dev-key", with a warning)
+//   DANCE_DATA_DIR  where uploads and outputs are stored (default "data")
+//   DANCE_MODELS_DIR folder with the BlazePose ONNX models (default "models")
+
+#include "JobService.hpp"
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include <cctype>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <string>
+
+using json = nlohmann::json;
+
+namespace
+{
+std::string envOr(const char* name, const std::string& fallback)
+{
+    const char* value = std::getenv(name);
+    return value && *value ? value : fallback;
+}
+
+// Keeps letters, digits, dashes and underscores (spaces become dashes), then adds .mp4.
+std::string safeFilename(const std::string& raw)
+{
+    std::string out;
+    for (unsigned char c : raw)
+    {
+        if (std::isalnum(c) || c == '-' || c == '_')
+            out += static_cast<char>(c);
+        else if (c == ' ')
+            out += '-';
+    }
+    if (out.empty())
+        out = "dance-export";
+    return out + ".mp4";
+}
+
+void reply(httplib::Response& res, int status, const json& body)
+{
+    res.status = status;
+    res.set_content(body.dump(), "application/json");
+}
+
+// The address the client used to reach us, so the links we return work from the browser.
+std::string baseUrl(const httplib::Request& req)
+{
+    const std::string proto = req.get_header_value("X-Forwarded-Proto", "http");
+    return proto + "://" + req.get_header_value("Host");
+}
+
+bool authorized(const httplib::Request& req, httplib::Response& res, const std::string& key)
+{
+    if (req.get_header_value("X-API-Key") == key)
+        return true;
+    reply(res, 401, {{"error", "Bad or missing API key"}});
+    return false;
+}
+}
+
+int main()
+{
+    const std::string apiKey = envOr("DANCE_API_KEY", "dev-key");
+    if (apiKey == "dev-key")
+        std::cerr << "WARNING: using the default API key 'dev-key'. Set DANCE_API_KEY before deploying.\n";
+    const int port = std::atoi(envOr("PORT", "8080").c_str());
+
+    JobService jobs(envOr("DANCE_DATA_DIR", "data"), envOr("DANCE_MODELS_DIR", "models"));
+    httplib::Server server;
+
+    // The page is served from another origin, so every response needs CORS headers.
+    server.set_post_routing_handler([](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+        res.set_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key");
+    });
+    server.Options(R"(.*)", [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
+
+    server.Get("/healthz", [](const httplib::Request&, httplib::Response& res) {
+        reply(res, 200, {{"ok", true}});
+    });
+
+    // Start a job: returns where to send the video.
+    server.Post("/api/v1/uploads", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!authorized(req, res, apiKey))
+            return;
+        const std::string id = jobs.createJob();
+        reply(res, 200, {{"jobId", id}, {"uploadUrl", baseUrl(req) + "/upload/" + id}});
+    });
+
+    // Receive the video, streamed to disk so large files don't sit in memory.
+    server.Put("/upload/:id", [&](const httplib::Request& req, httplib::Response& res,
+                                  const httplib::ContentReader& readBody) {
+        const std::string id = req.path_params.at("id");
+        if (!jobs.find(id))
+            return reply(res, 404, {{"error", "Unknown job"}});
+
+        std::ofstream file(jobs.uploadPath(id), std::ios::binary | std::ios::trunc);
+        const bool complete = readBody([&](const char* data, size_t length) {
+            file.write(data, static_cast<std::streamsize>(length));
+            return file.good();
+        });
+        file.close();
+        if (!complete || !file || !jobs.markUploaded(id))
+            return reply(res, 400, {{"error", "The upload didn't finish"}});
+        res.status = 200;
+    });
+
+    // Set the options and queue the export.
+    server.Post("/api/v1/jobs/:id/start", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!authorized(req, res, apiKey))
+            return;
+        const std::string id = req.path_params.at("id");
+        const auto job = jobs.find(id);
+        if (!job)
+            return reply(res, 404, {{"error", "Unknown job"}});
+        if (job->status != "uploaded")
+            return reply(res, 409, {{"error", "Upload the video before starting the export"}});
+
+        JobOptions options;
+        try
+        {
+            const json body = json::parse(req.body);
+            options.bpm = body.value("bpm", 120.0);
+            options.startTime = body.value("startTime", 0.0);
+            const json view = body.value("view", json::object());
+            options.view.skeleton = view.value("skeleton", true);
+            options.view.mask = view.value("mask", false);
+            options.view.split = view.value("split", false);
+            options.view.holdMask = view.value("holdMask", false);
+            options.filename = safeFilename(body.value("filename", std::string{}));
+        }
+        catch (const json::exception&)
+        {
+            return reply(res, 400, {{"error", "The options aren't valid JSON"}});
+        }
+        if (options.bpm < 20.0 || options.bpm > 400.0)
+            return reply(res, 400, {{"error", "BPM must be between 20 and 400"}});
+        if (options.startTime < 0.0)
+            return reply(res, 400, {{"error", "Start time can't be negative"}});
+
+        jobs.start(id, options);
+        reply(res, 202, {{"ok", true}});
+    });
+
+    // Poll the job's status.
+    server.Get("/api/v1/jobs/:id", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!authorized(req, res, apiKey))
+            return;
+        const auto job = jobs.find(req.path_params.at("id"));
+        if (!job)
+            return reply(res, 404, {{"error", "Unknown job"}});
+
+        json body = {{"status", job->status}, {"done", job->done}, {"total", job->total}};
+        if (job->status == "failed")
+            body["error"] = job->error;
+        if (job->status == "done")
+            body["downloadUrl"] = baseUrl(req) + "/files/" + job->id;
+        reply(res, 200, body);
+    });
+
+    // The finished video. The link is the authorization, since a <video> tag or download link can't
+    // send headers; this mirrors a signed URL.
+    server.Get("/files/:id", [&](const httplib::Request& req, httplib::Response& res) {
+        const auto job = jobs.find(req.path_params.at("id"));
+        if (!job || job->status != "done")
+            return reply(res, 404, {{"error", "No finished file for this job"}});
+        res.set_header("Content-Disposition", "attachment; filename=\"" + job->options.filename + "\"");
+        res.set_file_content(jobs.outputPath(job->id).string(), "video/mp4");
+    });
+
+    std::cout << "Listening on port " << port << "\n";
+    if (!server.listen("0.0.0.0", port))
+    {
+        std::cerr << "Could not listen on port " << port << "\n";
+        return 1;
+    }
+    return 0;
+}

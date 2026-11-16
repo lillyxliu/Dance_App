@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dance App</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="card">
+    <h1>Dance App</h1>
+    <p class="hint">Upload a dance video, pick the overlays and BPM, and get back an MP4 to download.</p>
+
+    <form id="job-form" novalidate>
+      <section>
+        <label for="video">Video file</label>
+        <input id="video" type="file" accept="video/*">
+      </section>
+
+      <section class="row">
+        <div>
+          <label for="bpm">BPM</label>
+          <input id="bpm" type="number" min="20" max="400" step="0.1" value="120">
+        </div>
+        <div>
+          <label for="start-time">Start time (s)</label>
+          <input id="start-time" type="number" min="0" step="0.01" value="0">
+        </div>
+      </section>
+
+      <fieldset>
+        <legend>Overlays</legend>
+        <label class="check"><input id="opt-skeleton" type="checkbox" checked> Skeleton</label>
+        <label class="check"><input id="opt-mask" type="checkbox"> Mask tint</label>
+        <label class="check"><input id="opt-split" type="checkbox"> Split view (mask beside video)</label>
+        <label class="check"><input id="opt-hold" type="checkbox"> Hold mask until next keyframe</label>
+      </fieldset>
+
+      <section>
+        <label for="filename">Output file name</label>
+        <input id="filename" type="text" placeholder="my-dance" maxlength="80">
+      </section>
+
+      <section>
+        <label for="api-key">API key</label>
+        <input id="api-key" type="password" autocomplete="off" placeholder="Paste your key once">
+      </section>
+
+      <button id="start" type="submit">Export MP4</button>
+    </form>
+
+    <section id="progress-section" hidden>
+      <p id="status-text" role="status">Waiting…</p>
+      <progress id="progress" max="100" value="0"></progress>
+    </section>
+
+    <section id="result" hidden>
+      <video id="preview" controls playsinline></video>
+      <a id="download" class="button" download>Download MP4</a>
+    </section>
+
+    <p id="error" class="error" role="alert" hidden></p>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

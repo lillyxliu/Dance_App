@@ -165,6 +165,23 @@ target_link_libraries(VideoExporterTests PRIVATE SFML::Graphics ${OpenCV_LIBS} P
 copy_runtime_dlls(VideoExporterTests)
 add_test(NAME VideoExporterTests COMMAND VideoExporterTests)
 
+# The web server's renderer: same job as VideoExporter, but no SFML, OpenGL or display.
+add_executable(HeadlessExporterTests
+    tests/HeadlessExporterTests.cpp
+    src/headless/HeadlessExporter.cpp
+    src/headless/HeadlessRender.cpp
+    src/AudioMux.cpp
+    src/Mp4Writer.cpp
+    src/MaskDepth.cpp
+    src/BlazePoseMath.cpp
+    src/BeatTimeline.cpp
+)
+target_include_directories(HeadlessExporterTests PRIVATE src)
+target_compile_definitions(HeadlessExporterTests PRIVATE DANCE_APP_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets")
+target_link_libraries(HeadlessExporterTests PRIVATE ${OpenCV_LIBS} PkgConfig::FFMPEG)
+copy_runtime_dlls(HeadlessExporterTests)
+add_test(NAME HeadlessExporterTests COMMAND HeadlessExporterTests)
+
 # Decodes the sample video's audio track (needs no audio device).
 add_executable(VideoAudioTests
     tests/VideoAudioTests.cpp
