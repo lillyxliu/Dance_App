@@ -119,3 +119,33 @@ video {
 @media (max-width: 480px) {
   .row { flex-direction: column; }
 }
+
+/* ---- BPM recommendation, split-view sub-options, cutout gallery ---- */
+.bpm-hint { margin-top: -6px; }
+.check.indent { padding-left: 26px; }
+.check:has(input:disabled) { opacity: 0.55; }
+
+h2 { margin: 18px 0 4px; font-size: 1.15rem; }
+
+.cutout-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(88px, 1fr));
+  gap: 8px;
+}
+.cutout-grid a {
+  display: block;
+  aspect-ratio: 1 / 2;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  /* A checkerboard, so the see-through background shows as see-through. */
+  background-color: #ffffff;
+  background-image:
+    linear-gradient(45deg, #d9dce2 25%, transparent 25%),
+    linear-gradient(-45deg, #d9dce2 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #d9dce2 75%),
+    linear-gradient(-45deg, transparent 75%, #d9dce2 75%);
+  background-size: 14px 14px;
+  background-position: 0 0, 0 7px, 7px -7px, -7px 0;
+}
+.cutout-grid img { width: 100%; height: 100%; object-fit: contain; display: block; }

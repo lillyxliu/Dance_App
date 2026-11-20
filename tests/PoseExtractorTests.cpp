@@ -1,5 +1,6 @@
 // Runs the extractor's dancer-tracking job on the sample video: every frame of the span gets a tracked
 // pose (forward from the clicked frame, then back to the start), and only keyframes keep their mask.
+// Several picks each restart tracking with the dancer picked there, and part of the video can be redone.
 // Exits with 77 (skipped) when the models or the sample video are missing.
 #include "PoseCache.hpp"
 #include "PoseExtractor.hpp"
@@ -61,7 +62,7 @@ int main()
 
     // Clicked on the middle of the span, on the dancer standing in the middle of the frame.
     {
-        extractor.startTracking(video, span, TrackSeed{112, {0.5f, 0.5f}}, keyframes);
+        extractor.startTracking(video, span, {TrackSeed{112, {0.5f, 0.5f}}}, keyframes);
         CHECK(extractor.total() == span.size());
         CHECK(waitForJob(extractor, cache));
         CHECK(extractor.error().empty());
@@ -87,18 +88,49 @@ int main()
     // Without a seed it starts at the span's first frame, and a stopped job leaves what it found.
     {
         PoseCache fresh;
-        extractor.startTracking(video, span, std::nullopt, keyframes);
+        extractor.startTracking(video, span, {}, keyframes);
         CHECK(waitForJob(extractor, fresh));
         CHECK(untrackedFrameCount(span, fresh) == 0);
-        extractor.startTracking(video, span, std::nullopt, keyframes);
+        extractor.startTracking(video, span, {}, keyframes);
         extractor.cancel();
         CHECK(!extractor.isRunning());
+    }
+
+    // Two picks: each restarts tracking at its frame, and every frame of the span still gets a pose.
+    {
+        PoseCache picked;
+        extractor.startTracking(video, span, {TrackSeed{118, {0.5f, 0.5f}}, TrackSeed{106, {0.5f, 0.5f}}}, keyframes);
+        CHECK(waitForJob(extractor, picked));
+        CHECK(extractor.error().empty());
+        CHECK(untrackedFrameCount(span, picked) == 0);
+        for (int frame = span.first; frame <= span.last; ++frame)
+        {
+            const Pose* pose = picked.find(frame);
+            CHECK(pose && pose->tracked && pose->detected);
+        }
+    }
+
+    // Redoing only the stretch from a new pick (frame 112) to the frame before the next one (117)
+    // touches only those frames.
+    {
+        PoseCache part;
+        const FrameSpan stretch{112, 117};
+        extractor.startTracking(video, stretch, {TrackSeed{106, {0.5f, 0.5f}}, TrackSeed{112, {0.5f, 0.5f}},
+                                                 TrackSeed{118, {0.5f, 0.5f}}},
+                                keyframes);
+        CHECK(extractor.total() == stretch.size());
+        CHECK(waitForJob(extractor, part));
+        CHECK(part.size() == static_cast<std::size_t>(stretch.size()));
+        CHECK(untrackedFrameCount(stretch, part) == 0);
+        CHECK(!part.find(111) && !part.find(118));
+        const Pose* first = part.find(112);
+        CHECK(first && first->detected && !first->mask.empty()); // 112 is a keyframe: it keeps its mask
     }
 
     // An empty span does nothing, and the extractor can go on to another job.
     {
         PoseCache fresh;
-        extractor.startTracking(video, FrameSpan{}, std::nullopt, {});
+        extractor.startTracking(video, FrameSpan{}, {}, {});
         CHECK(waitForJob(extractor, fresh));
         CHECK(fresh.size() == 0);
     }

@@ -1,28 +1,15 @@
 #pragma once
 
+#include "AudioDecode.hpp"
+
 #include <SFML/Audio.hpp>
 
-#include <cstdint>
 #include <mutex>
 #include <optional>
-#include <stop_token>
 #include <string>
 #include <thread>
-#include <vector>
 
 class VideoPlayer;
-
-// A video's audio track decoded to 16-bit PCM (interleaved; mono or stereo).
-struct DecodedAudio
-{
-    std::vector<std::int16_t> samples;
-    unsigned channels = 0;
-    unsigned sampleRate = 0;
-};
-
-// Decodes the first audio track of `path`. Returns false if the file can't be read; a file with no audio
-// track succeeds with no samples. Stops early (returning false) when `stop` is requested.
-bool decodeAudio(const std::string& path, DecodedAudio& out, std::stop_token stop);
 
 // Plays the audio of the video a VideoPlayer is showing, following its play, pause, seek and loop. The
 // track is decoded on a background thread, so a video starts silent for a moment after it's opened.

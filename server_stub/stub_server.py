@@ -82,6 +82,13 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {"jobId": job_id, "uploadUrl": f"http://localhost:{PORT}/upload/{job_id}"},
             )
+        # POST /api/v1/jobs/{id}/analyze: the real server detects the BPM; the stub always says 120.
+        if len(parts) == 5 and parts[:3] == ["api", "v1", "jobs"] and parts[4] == "analyze":
+            if not self._authorized():
+                return
+            if self._job_or_404(parts[3]) is None:
+                return
+            return self._json(200, {"bpm": 120.0, "firstBeat": 0.0, "confidence": 0.0})
         # POST /api/v1/jobs/{id}/start
         if len(parts) == 5 and parts[:3] == ["api", "v1", "jobs"] and parts[4] == "start":
             if not self._authorized():
@@ -142,6 +149,7 @@ class Handler(BaseHTTPRequestHandler):
                 "done": 100,
                 "total": 100,
                 "downloadUrl": f"http://localhost:{PORT}/files/{parts[3]}",
+                "cutouts": [],  # the stub doesn't make cutouts
             })
         # GET /files/{id}: the finished video. Like a signed URL, the link itself is the authorization,
         # since a <video> tag or a download link can't send headers.

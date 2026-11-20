@@ -23,7 +23,7 @@ set(HTTPLIB_COMPILE OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(httplib json)
 
 # ---- OpenCV, FFmpeg: the same libraries the desktop app uses ----
-find_package(OpenCV REQUIRED COMPONENTS core imgproc videoio)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswresample)
 find_package(Threads REQUIRED)
@@ -43,6 +43,10 @@ add_executable(DanceServer
     ../src/BeatTimeline.cpp
     ../src/PoseEstimator.cpp
     ../src/PoseExtractor.cpp
+    ../src/AudioDecode.cpp
+    ../src/BpmDetector.cpp
+    ../src/Cutout.cpp
+    ../src/CutoutExporter.cpp
 )
 target_include_directories(DanceServer PRIVATE ../src)
 target_link_libraries(DanceServer PRIVATE

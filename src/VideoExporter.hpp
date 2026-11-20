@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <future>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -31,6 +32,7 @@ public:
         bool mask = false;     // tinted over the video
         bool split = false;    // the mask alone beside the video
         bool holdMask = false; // split view: keep each keyframe's mask up until the next keyframe
+        bool cutout = false;   // split view: the dancer's own pixels cut out, not the colored mask
     };
 
     // `paneGap`: pixels of black between the panes in the split view.
@@ -94,5 +96,10 @@ private:
     sf::RenderTexture canvas_;
     MaskOverlay tintOverlay_;
     MaskOverlay splitOverlay_;
+    // The split pane's cutout, made from the frame its pose is on. When holding, that's the last keyframe,
+    // which the export passed earlier, so it's kept until the next keyframe replaces it.
+    std::optional<Cutout> cutout_;
+    int cutoutFrame_ = -1;
+    CutoutOverlay cutoutOverlay_;
     Mp4Writer writer_;
 };

@@ -40,6 +40,8 @@ public:
     const std::string& path() const { return path_; }
 
     const sf::Texture& texture() const { return texture_; }
+    // The frame in the texture, as decoded (BGR). Empty before the first frame.
+    const cv::Mat& frameBgr() const { return frameBgr_; }
     sf::Vector2u frameSize() const { return texture_.getSize(); }
 
 private:

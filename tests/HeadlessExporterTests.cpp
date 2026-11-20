@@ -3,8 +3,11 @@
 // VideoExporterTests, this needs no SFML, OpenGL or display.
 #include "headless/HeadlessExporter.hpp"
 
+#include "Cutout.hpp"
+#include "CutoutExporter.hpp"
 #include "Mp4Writer.hpp"
 
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/videoio.hpp>
 
 #include <atomic>
@@ -104,8 +107,15 @@ int main()
     // ---- Skeleton only: every frame, the video's size, joints drawn where a pose was found ----
     {
         std::filesystem::remove(out);
-        const headless::ExportResult r = headless::exportVideo(source, out, {}, beats, poses);
+        int lastDone = 0, finishingCalls = 0, framesAtFinishing = -1;
+        const headless::ExportResult r = headless::exportVideo(
+            source, out, {}, beats, poses, nullptr, [&](int done, int) { lastDone = done; },
+            [&] {
+                ++finishingCalls;
+                framesAtFinishing = lastDone;
+            });
         CHECK(r.ok && r.error.empty() && r.frames == kFrames);
+        CHECK(finishingCalls == 1 && framesAtFinishing == kFrames); // once, after the last frame
         const std::vector<cv::Mat> frames = readFrames(out);
         CHECK(frames.size() == kFrames);
         if (frames.size() == kFrames)
@@ -158,12 +168,88 @@ int main()
         }
     }
 
+    // ---- Cutout split view: the dancer's own pixels (gray here), not the pink mask ----
+    {
+        headless::ExportOptions options;
+        options.skeleton = false;
+        options.split = true;
+        options.cutout = true;
+        const headless::ExportResult r = headless::exportVideo(source, out, options, beats, poses);
+        CHECK(r.ok && r.frames == kFrames);
+        const std::vector<cv::Mat> frames = readFrames(out);
+        CHECK(frames.size() == kFrames);
+        if (frames.size() == kFrames)
+        {
+            const int maskX = kSize.width + kGap + 32;
+            CHECK(isGray(frames[5].at<cv::Vec3b>(24, maskX)));
+            CHECK(isBlack(frames[4].at<cv::Vec3b>(24, maskX)));
+            CHECK(isBlack(frames[6].at<cv::Vec3b>(24, maskX)));
+        }
+
+        options.holdMask = true; // held from the keyframe (frame 5) until the next one (frame 10)
+        CHECK(headless::exportVideo(source, out, options, beats, poses).ok);
+        const std::vector<cv::Mat> held = readFrames(out);
+        CHECK(held.size() == kFrames);
+        if (held.size() == kFrames)
+        {
+            const int maskX = kSize.width + kGap + 32;
+            CHECK(isBlack(held[4].at<cv::Vec3b>(24, maskX)));
+            for (int i = 5; i < 10; ++i)
+                CHECK(isGray(held[i].at<cv::Vec3b>(24, maskX)));
+            CHECK(isBlack(held[10].at<cv::Vec3b>(24, maskX)));
+        }
+    }
+
+    // ---- makeCutout: cropped to the dancer, with the mask as alpha; drawCutout blends it back ----
+    {
+        cv::Mat frame(kSize, CV_8UC3, cv::Scalar(10, 200, 30));
+        Pose pose = makePose();
+        pose.mask = cv::Mat(256, 256, CV_8U, cv::Scalar(0));
+        pose.mask(cv::Rect(0, 0, 128, 256)).setTo(255); // the dancer is the left half of the frame
+        const auto cutout = makeCutout(frame, pose);
+        CHECK(cutout.has_value());
+        if (cutout)
+        {
+            CHECK(cutout->bgra.channels() == 4);
+            CHECK(cutout->rect.x == 0.f && cutout->rect.width > 0.45f && cutout->rect.width < 0.7f);
+            CHECK(cutout->bgra.at<cv::Vec4b>(24, 2) == cv::Vec4b(10, 200, 30, 255));
+            CHECK(cutout->bgra.at<cv::Vec4b>(24, cutout->bgra.cols - 1)[3] == 0); // the margin is see-through
+
+            cv::Mat canvas(kSize, CV_8UC3, cv::Scalar::all(0));
+            drawCutout(canvas, *cutout, cv::Rect(0, 0, kSize.width, kSize.height));
+            CHECK(canvas.at<cv::Vec3b>(24, 5) == cv::Vec3b(10, 200, 30));
+            CHECK(canvas.at<cv::Vec3b>(24, 60) == cv::Vec3b(0, 0, 0));
+        }
+        Pose noMask = makePose();
+        noMask.mask.release();
+        CHECK(!makeCutout(frame, noMask).has_value());
+    }
+
+    // ---- writeCutoutPngs: one transparent PNG per keyframe pose, read from the video ----
+    {
+        const std::filesystem::path folder = dir / "HeadlessExporterTests-cutouts";
+        std::filesystem::remove_all(folder);
+        std::string error;
+        const auto files = writeCutoutPngs(source, {{5, makePose(), "cutout-001"}}, folder, error);
+        CHECK(error.empty() && files.size() == 1);
+        if (files.size() == 1)
+        {
+            const cv::Mat png = cv::imread(files[0].string(), cv::IMREAD_UNCHANGED);
+            CHECK(png.channels() == 4 && png.cols > 0);
+            CHECK(files[0].filename() == "cutout-001.png");
+        }
+        std::filesystem::remove_all(folder);
+    }
+
     // ---- Cancelling deletes the file and says so ----
     {
         std::filesystem::remove(out);
         std::atomic<bool> cancel{true};
-        const headless::ExportResult r = headless::exportVideo(source, out, {}, beats, poses, &cancel);
+        bool finished = false;
+        const headless::ExportResult r =
+            headless::exportVideo(source, out, {}, beats, poses, &cancel, {}, [&] { finished = true; });
         CHECK(!r.ok && r.error == "Cancelled");
+        CHECK(!finished); // a cancelled export never gets to finishing
         CHECK(!std::filesystem::exists(out) && !std::filesystem::exists(out + ".video-only.mp4"));
     }
 

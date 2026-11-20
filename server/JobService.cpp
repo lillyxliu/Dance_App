@@ -1,10 +1,13 @@
 #include "JobService.hpp"
 
+#include "AudioDecode.hpp"
+#include "CutoutExporter.hpp"
 #include "PoseCache.hpp"
 
 #include <opencv2/videoio.hpp>
 
 #include <chrono>
+#include <cstdio>
 #include <iostream>
 #include <random>
 #include <system_error>
@@ -122,7 +125,7 @@ void JobService::run(const std::string& id)
     {
         std::lock_guard lock(mutex_);
         Job& job = jobs_.at(id);
-        job.status = "running";
+        job.status = "preparing"; // reading the video's length, loading the pose models
         options = job.options;
     }
 
@@ -190,6 +193,13 @@ void JobService::run(const std::string& id)
             Job& job = jobs_.at(id);
             job.done = done;
             job.total = total;
+        },
+        [this, &id] {
+            std::lock_guard lock(mutex_);
+            Job& job = jobs_.at(id);
+            job.status = "finishing"; // writing the last frames and copying the audio in
+            job.done = 0;
+            job.total = 0;
         });
 
     if (!result.warning.empty())
@@ -197,8 +207,74 @@ void JobService::run(const std::string& id)
     if (!result.ok)
         return fail(id, result.error);
 
+    // The dancer cut out of each keyframe that has a pose, as transparent PNGs, named after the video.
+    std::vector<std::filesystem::path> cutoutFiles;
+    if (options.cutouts)
+    {
+        const std::string stem = options.filename.size() > 4 ? options.filename.substr(0, options.filename.size() - 4)
+                                                              : std::string("dance");
+        std::vector<CutoutFrame> cutoutFrames;
+        for (int frame : frames)
+        {
+            const Pose* pose = poses.find(frame);
+            if (!pose || pose->mask.empty())
+                continue;
+            char suffix[32];
+            std::snprintf(suffix, sizeof(suffix), "-cutout-%03d", static_cast<int>(cutoutFrames.size()) + 1);
+            cutoutFrames.push_back({frame, *pose, stem + suffix});
+        }
+        {
+            std::lock_guard lock(mutex_);
+            Job& job = jobs_.at(id);
+            job.status = "saving-cutouts";
+            job.done = 0;
+            job.total = static_cast<int>(cutoutFrames.size());
+        }
+        std::string error;
+        cutoutFiles = writeCutoutPngs(input, cutoutFrames, dataDir_ / "outputs" / (id + "-cutouts"), error, {},
+                                      [this, &id](int done, int) {
+                                          std::lock_guard lock(mutex_);
+                                          jobs_.at(id).done = done;
+                                      });
+        if (!error.empty())
+            std::cerr << id << ": cutouts: " << error << "\n"; // the video is still fine; keep what was saved
+    }
+
     std::lock_guard lock(mutex_);
-    jobs_.at(id).status = "done";
+    Job& job = jobs_.at(id);
+    job.cutoutFiles = std::move(cutoutFiles);
+    job.status = "done";
+}
+
+std::optional<BpmEstimate> JobService::analyze(const std::string& id, std::string& message)
+{
+    {
+        std::lock_guard lock(mutex_);
+        const auto it = jobs_.find(id);
+        if (it == jobs_.end())
+        {
+            message = "Unknown job";
+            return std::nullopt;
+        }
+        if (it->second.status == "awaiting-upload")
+        {
+            message = "Upload the video first";
+            return std::nullopt;
+        }
+    }
+
+    DecodedAudio audio;
+    std::optional<BpmEstimate> estimate;
+    if (!decodeAudio(uploadPath(id).string(), audio, {}))
+        message = "Could not read the video's audio";
+    else if (audio.samples.empty())
+        message = "This video has no audio to find the beat in";
+    else if (!(estimate = detectBpm(audio)))
+        message = "No steady beat found in the audio";
+
+    std::lock_guard lock(mutex_);
+    jobs_.at(id).bpm = estimate;
+    return estimate;
 }
 
 void JobService::fail(const std::string& id, const std::string& error)

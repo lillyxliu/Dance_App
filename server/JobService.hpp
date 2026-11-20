@@ -3,6 +3,7 @@
 // Keeps track of export jobs and runs them one at a time on a worker thread. Files live in the data
 // folder for now (a stand-in for Cloud Storage); job status is kept in memory (a stand-in for Firestore).
 
+#include "BpmDetector.hpp"
 #include "PoseExtractor.hpp"
 #include "headless/HeadlessExporter.hpp"
 
@@ -14,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 struct JobOptions
 {
@@ -21,17 +23,21 @@ struct JobOptions
     double startTime = 0.0;
     headless::ExportOptions view;
     std::string filename = "dance-export.mp4"; // the name the user downloads it as
+    bool cutouts = false; // also save the dancer cut out of each keyframe, as transparent PNGs
 };
 
 struct Job
 {
     std::string id;
-    // awaiting-upload -> uploaded -> queued -> running -> done | failed
+    // awaiting-upload -> uploaded -> queued -> preparing -> finding-poses -> rendering -> finishing
+    // -> saving-cutouts (only when asked for) -> done; or failed at any point
     std::string status = "awaiting-upload";
     JobOptions options;
     int done = 0;
     int total = 0;
     std::string error;
+    std::optional<BpmEstimate> bpm;                   // set by analyze(), if the music has a steady beat
+    std::vector<std::filesystem::path> cutoutFiles;  // the keyframe cutouts saved, in keyframe order
 };
 
 class JobService
@@ -51,6 +57,10 @@ public:
     // Queues the job. False if it doesn't exist or its upload hasn't finished.
     bool start(const std::string& id, const JobOptions& options);
     std::optional<Job> find(const std::string& id) const;
+    // Works out the uploaded video's BPM and first beat (runs on the calling thread; takes a few seconds).
+    // Nothing when there's no music with a steady beat; then `message` says why. Also nothing, with a
+    // message, if the job doesn't exist or its upload hasn't finished.
+    std::optional<BpmEstimate> analyze(const std::string& id, std::string& message);
 
 private:
     void worker();

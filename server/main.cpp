@@ -136,7 +136,9 @@ int main()
             options.view.mask = view.value("mask", false);
             options.view.split = view.value("split", false);
             options.view.holdMask = view.value("holdMask", false);
+            options.view.cutout = view.value("cutout", false);
             options.filename = safeFilename(body.value("filename", std::string{}));
+            options.cutouts = body.value("cutouts", false);
         }
         catch (const json::exception&)
         {
@@ -163,8 +165,45 @@ int main()
         if (job->status == "failed")
             body["error"] = job->error;
         if (job->status == "done")
+        {
             body["downloadUrl"] = baseUrl(req) + "/files/" + job->id;
+            json cutouts = json::array();
+            for (std::size_t i = 0; i < job->cutoutFiles.size(); ++i)
+                cutouts.push_back({{"url", baseUrl(req) + "/files/" + job->id + "/cutouts/" + std::to_string(i + 1)},
+                                   {"name", job->cutoutFiles[i].filename().string()}});
+            body["cutouts"] = cutouts;
+        }
         reply(res, 200, body);
+    });
+
+    // Work out the uploaded video's BPM and first beat, to recommend before the export starts.
+    server.Post("/api/v1/jobs/:id/analyze", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!authorized(req, res, apiKey))
+            return;
+        const std::string id = req.path_params.at("id");
+        const auto job = jobs.find(id);
+        if (!job)
+            return reply(res, 404, {{"error", "Unknown job"}});
+        if (job->status == "awaiting-upload")
+            return reply(res, 409, {{"error", "Upload the video first"}});
+
+        std::string message;
+        const auto estimate = jobs.analyze(id, message);
+        if (!estimate)
+            return reply(res, 200, {{"bpm", nullptr}, {"message", message}});
+        reply(res, 200, {{"bpm", estimate->bpm}, {"firstBeat", estimate->firstBeat},
+                         {"confidence", estimate->confidence}});
+    });
+
+    // One keyframe's dancer cutout (a transparent PNG). Like the video's link, the link is the authorization.
+    server.Get("/files/:id/cutouts/:n", [&](const httplib::Request& req, httplib::Response& res) {
+        const auto job = jobs.find(req.path_params.at("id"));
+        const int n = std::atoi(req.path_params.at("n").c_str());
+        if (!job || job->status != "done" || n < 1 || n > static_cast<int>(job->cutoutFiles.size()))
+            return reply(res, 404, {{"error", "No such cutout"}});
+        const std::filesystem::path& file = job->cutoutFiles[static_cast<std::size_t>(n - 1)];
+        res.set_header("Content-Disposition", "attachment; filename=\"" + file.filename().string() + "\"");
+        res.set_file_content(file.string(), "image/png");
     });
 
     // The finished video. The link is the authorization, since a <video> tag or download link can't

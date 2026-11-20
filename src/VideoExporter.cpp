@@ -36,6 +36,9 @@ bool VideoExporter::start(const std::string& videoPath, const std::string& outPa
     total_ = 0;
     tintOverlay_.invalidate();
     splitOverlay_.invalidate();
+    cutoutOverlay_.invalidate();
+    cutout_.reset();
+    cutoutFrame_ = -1;
 
     // Read the first frame now: it gives the output size.
     if (!capture_.open(videoPath, cv::CAP_FFMPEG) || !capture_.read(frameBgr_) || frameBgr_.empty())
@@ -192,7 +195,23 @@ cv::Mat VideoExporter::render(int index, const PoseCache& poses)
     {
         const int maskFrame = view_.holdMask ? heldKeyframeFrame(beats_, index, fps_, total_) : index;
         const sf::FloatRect right({size.x + static_cast<float>(paneGap_), 0.f}, size);
-        drawMaskOnBlack(canvas_, splitOverlay_, poses.find(maskFrame), maskFrame, right);
+        if (view_.cutout)
+        {
+            // frameBgr_ is this frame (already scaled to the canvas's frame size above).
+            if (maskFrame == index)
+            {
+                const Pose* pose = poses.find(index);
+                cutout_ = pose ? makeCutout(frameBgr_, *pose) : std::nullopt;
+                cutoutFrame_ = index;
+            }
+            drawMaskOnBlack(canvas_, splitOverlay_, nullptr, maskFrame, right); // just the black pane
+            if (cutout_ && cutoutFrame_ == maskFrame)
+                cutoutOverlay_.draw(canvas_, *cutout_, cutoutFrame_, right);
+        }
+        else
+        {
+            drawMaskOnBlack(canvas_, splitOverlay_, poses.find(maskFrame), maskFrame, right);
+        }
     }
     canvas_.display();
 

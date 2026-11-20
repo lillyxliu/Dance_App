@@ -221,6 +221,27 @@ int main()
         }
     }
 
+    // ---- Cutout split view: the dancer's own pixels (gray here), held from keyframe 5 until keyframe 10 ----
+    {
+        VideoExporter::View view;
+        view.skeleton = false;
+        view.split = true;
+        view.holdMask = true;
+        view.cutout = true;
+        CHECK(exporter.start(source, out, view, beats));
+        finishExport(exporter, poses);
+        const std::vector<cv::Mat> frames = readFrames(out);
+        CHECK(frames.size() == kFrames);
+        if (frames.size() == kFrames)
+        {
+            const int maskX = kSize.width + kGap + 32;
+            CHECK(isBlack(frames[4].at<cv::Vec3b>(24, maskX)));
+            for (int i = 5; i < 10; ++i)
+                CHECK(isGray(frames[i].at<cv::Vec3b>(24, maskX)));
+            CHECK(isBlack(frames[10].at<cv::Vec3b>(24, maskX)));
+        }
+    }
+
     // ---- Cancelling deletes the file ----
     {
         std::filesystem::remove(out);
