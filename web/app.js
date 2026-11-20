@@ -6,7 +6,8 @@
 //   USE_FAKE_API = false -> talks to the real server at API_BASE (local DanceServer, or Cloud Run later).
 //
 // Flow: picking a video uploads it straight away and asks the server for its BPM, which fills in the
-// BPM and start-time fields as a recommendation. Export then starts the job on that upload.
+// BPM and first-beat fields as a recommendation. Export then starts the job on that upload. The API key
+// lives in the Settings dialog. The preview card sketches the chosen overlays (preview.js).
 
 // const USE_FAKE_API = true;
 // const API_BASE = "https://YOUR-SERVICE-URL.a.run.app"; // filled in after the Cloud Run deploy
@@ -18,28 +19,42 @@ const POLL_MS = 1000;
 const $ = (id) => document.getElementById(id);
 const els = {
   form: $("job-form"),
+  dropzone: $("dropzone"),
   video: $("video"),
+  fileName: $("file-name"),
+  fileMeta: $("file-meta"),
+  uploadChip: $("upload-chip"),
   bpm: $("bpm"),
+  bpmHalf: $("bpm-half"),
+  bpmDouble: $("bpm-double"),
   startTime: $("start-time"),
   bpmHint: $("bpm-hint"),
   skeleton: $("opt-skeleton"),
   mask: $("opt-mask"),
   split: $("opt-split"),
+  splitOptions: $("split-options"),
   hold: $("opt-hold"),
-  cutout: $("opt-cutout"),
+  paneMask: $("pane-mask"),
+  cutout: $("pane-cutout"),
   cutouts: $("opt-cutouts"),
   filename: $("filename"),
-  apiKey: $("api-key"),
   start: $("start"),
-  progressSection: $("progress-section"),
-  statusText: $("status-text"),
+  error: $("error"),
+  settingsButton: $("settings-button"),
+  settingsDialog: $("settings-dialog"),
+  settingsForm: $("settings-form"),
+  settingsNote: $("settings-note"),
+  apiKey: $("api-key"),
+  keyDot: $("key-dot"),
+  progressCard: $("progress-card"),
+  stageList: $("stage-list"),
   progress: $("progress"),
-  result: $("result"),
-  preview: $("preview"),
+  statusText: $("status-text"),
+  resultCard: $("result-card"),
+  resultVideo: $("result-video"),
   download: $("download"),
   cutoutSection: $("cutouts"),
   cutoutGrid: $("cutout-grid"),
-  error: $("error"),
 };
 
 // ---- Storage (per-browser convenience only; wrapped in try/catch in case it's blocked) ----
@@ -52,7 +67,8 @@ function loadApiKey() {
 }
 function saveApiKey(key) {
   try {
-    localStorage.setItem(KEY_STORAGE, key);
+    if (key) localStorage.setItem(KEY_STORAGE, key);
+    else localStorage.removeItem(KEY_STORAGE);
   } catch {
     /* storage blocked: the key just won't be remembered */
   }
@@ -60,7 +76,7 @@ function saveApiKey(key) {
 
 // ---- API: fake (in-browser) and real (fetch) share the same calls ----
 const fakeApi = {
-  // The file to "export" is kept here so the preview can play it.
+  // The file to "export" is kept here so the result can play it.
   pendingFile: null,
   jobs: new Map(),
 
@@ -71,7 +87,6 @@ const fakeApi = {
     return { jobId, uploadUrl: "fake://upload" };
   },
   async upload(_url, file, onProgress) {
-    // Fake a 1-second upload with progress.
     for (let p = 0; p <= 100; p += 10) {
       onProgress(p / 100);
       await sleep(100);
@@ -114,7 +129,7 @@ const realApi = {
       headers: this.headers(),
       body: JSON.stringify({ filename: file.name, size: file.size, contentType: file.type }),
     });
-    if (res.status === 401) throw new Error("The API key wasn't accepted.");
+    if (res.status === 401) throw new KeyError("The API key wasn't accepted. Check it in Settings.");
     if (!res.ok) throw new Error(`Upload request failed (${res.status})`);
     return res.json(); // { jobId, uploadUrl }
   },
@@ -127,7 +142,7 @@ const realApi = {
         if (e.lengthComputable) onProgress(e.loaded / e.total);
       };
       xhr.onload = () => (xhr.status < 300 ? resolve() : reject(new Error(`Upload failed (${xhr.status})`)));
-      xhr.onerror = () => reject(new Error("Upload failed (network error)"));
+      xhr.onerror = () => reject(new Error("Upload failed (network error). Is the server running?"));
       xhr.send(file);
     });
   },
@@ -142,7 +157,7 @@ const realApi = {
       headers: this.headers(),
       body: JSON.stringify(options),
     });
-    if (!res.ok) throw new Error(`Could not start the job (${res.status})`);
+    if (!res.ok) throw new Error(`Could not start the export (${res.status})`);
     return res.json();
   },
   async getJob(jobId) {
@@ -152,6 +167,9 @@ const realApi = {
   },
 };
 
+// A rejected API key: handled by opening Settings.
+class KeyError extends Error {}
+
 const api = USE_FAKE_API ? fakeApi : realApi;
 let currentKey = "";
 // The upload of the video picked now: { file, jobId }. Set once it's on the server.
@@ -160,6 +178,7 @@ let busy = false;
 
 // ---- Helpers ----
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const hasKey = () => USE_FAKE_API || Boolean(currentKey);
 
 function showError(message) {
   els.error.textContent = message;
@@ -170,67 +189,127 @@ function setBusy(value, label = "Working…") {
   busy = value;
   els.start.disabled = value;
   els.video.disabled = value;
+  els.dropzone.classList.toggle("busy", value);
   els.start.textContent = value ? label : "Export MP4";
 }
 
-function setProgress(label, fraction) {
-  els.progressSection.hidden = false;
-  els.statusText.textContent = label;
-  els.progress.value = Math.round(fraction * 100);
+function setChip(text, kind = "") {
+  els.uploadChip.textContent = text;
+  els.uploadChip.className = `chip ${kind}`;
+  els.uploadChip.hidden = !text;
 }
 
-function setBpmHint(text) {
-  els.bpmHint.textContent = text;
-  els.bpmHint.hidden = !text;
+function setBpmHint(html) {
+  els.bpmHint.innerHTML = html;
+  els.bpmHint.hidden = !html;
 }
 
-// Takes the key from the field (saving it in this browser) if one was typed.
-function useTypedKey() {
+function formatSize(bytes) {
+  return bytes > 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} KB`;
+}
+
+function escapeHtml(text) {
+  return text.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+// Cleans up the typed name: no path characters, and it always ends in .mp4.
+function outputName(raw) {
+  const base = (raw || "dance-export").trim().replace(/\.mp4$/i, "").replace(/[^A-Za-z0-9 _-]+/g, "").replace(/\s+/g, "-");
+  return (base || "dance-export") + ".mp4";
+}
+
+// ---- Settings (the API key) ----
+function updateKeyIndicator() {
+  const ok = hasKey();
+  els.keyDot.classList.toggle("ok", ok);
+  els.keyDot.title = ok ? "API key saved" : "No API key yet";
+  els.apiKey.placeholder = currentKey ? "Saved in this browser (type to replace)" : "Paste your key";
+}
+
+function openSettings(note = "") {
+  els.settingsNote.textContent = note;
+  els.settingsNote.hidden = !note;
+  els.apiKey.value = "";
+  updateKeyIndicator();
+  els.settingsDialog.showModal();
+  els.apiKey.focus();
+}
+
+els.settingsButton.addEventListener("click", () => openSettings());
+els.settingsDialog.addEventListener("close", () => {
+  if (els.settingsDialog.returnValue !== "save") return;
   const typed = els.apiKey.value.trim();
   if (typed) {
     currentKey = typed;
     saveApiKey(typed);
   }
-  return USE_FAKE_API || Boolean(currentKey);
+  updateKeyIndicator();
+  // A video was waiting for the key: upload it now.
+  if (hasKey() && !busy && !uploaded && els.video.files && els.video.files.length > 0) onVideoPicked();
+});
+
+// ---- Options and the preview ----
+function currentOptions() {
+  return {
+    skeleton: els.skeleton.checked,
+    mask: els.mask.checked,
+    split: els.split.checked,
+    hold: els.hold.checked,
+    cutout: els.cutout.checked,
+    cutouts: els.cutouts.checked,
+  };
 }
 
-// Cleans up the typed name: no path characters, and it always ends in .mp4.
-function outputName(raw) {
-  const base = (raw || "dance-export").trim().replace(/[^A-Za-z0-9 _-]+/g, "").replace(/\s+/g, "-");
-  return (base || "dance-export") + ".mp4";
+function syncOptions() {
+  const split = els.split.checked;
+  els.splitOptions.classList.toggle("off", !split);
+  for (const input of [els.hold, els.paneMask, els.cutout]) input.disabled = !split;
+  if (window.renderPreview) window.renderPreview(currentOptions());
 }
+for (const input of [els.skeleton, els.mask, els.split, els.hold, els.paneMask, els.cutout, els.cutouts])
+  input.addEventListener("change", syncOptions);
 
-// Returns an error message, or "" if the form is OK.
-function validate() {
-  if (!els.video.files || els.video.files.length === 0) return "Choose a video file first.";
+// ---- Beat ----
+function scaleBpm(factor) {
   const bpm = Number(els.bpm.value);
-  if (!Number.isFinite(bpm) || bpm < 20 || bpm > 400) return "BPM must be between 20 and 400.";
-  const start = Number(els.startTime.value);
-  if (!Number.isFinite(start) || start < 0) return "Start time can't be negative.";
-  if (!USE_FAKE_API && !els.apiKey.value.trim() && !currentKey) return "Enter your API key.";
-  return "";
+  if (!Number.isFinite(bpm)) return;
+  els.bpm.value = Math.min(400, Math.max(20, bpm * factor)).toFixed(2);
 }
+els.bpmHalf.addEventListener("click", () => scaleBpm(0.5));
+els.bpmDouble.addEventListener("click", () => scaleBpm(2));
 
+// ---- Upload and BPM detection ----
 // Uploads `file`, then (when `detect` is set) asks for its BPM and fills in the recommendation.
 async function uploadVideo(file, detect) {
-  setProgress("Preparing upload…", 0);
+  setChip("Starting upload…", "working");
   const { jobId, uploadUrl } = await api.createUpload(file);
-  await api.upload(uploadUrl, file, (f) => setProgress("Uploading video…", f));
+  await api.upload(uploadUrl, file, (f) => setChip(`Uploading ${Math.round(f * 100)}%`, "working"));
   uploaded = { file, jobId };
+  setChip("Uploaded", "ok");
   if (!detect) return;
 
-  setProgress("Detecting the BPM…", 1);
+  setChip("Detecting the BPM…", "working");
   const result = await api.analyze(jobId);
   if (result.bpm) {
     els.bpm.value = result.bpm.toFixed(2);
     els.startTime.value = result.firstBeat.toFixed(3);
-    const unsure = result.confidence < 0.2 ? " The beat isn't clear: check it by ear." : "";
+    const unsure = result.confidence < 0.2 ? " The beat isn't clear, so check it by ear." : "";
     setBpmHint(
-      `Detected ${result.bpm.toFixed(1)} BPM, first beat at ${result.firstBeat.toFixed(2)} s. ` +
-        `If it's half or double what you dance to, change it.${unsure}`
+      `<strong>Detected ${result.bpm.toFixed(1)} BPM</strong>, first beat at ${result.firstBeat.toFixed(2)} s. ` +
+        `.${unsure}`
     );
+    setChip(`Uploaded · ${result.bpm.toFixed(0)} BPM`, "ok");
   } else {
-    setBpmHint(result.message || "Couldn't find a steady beat: set the BPM yourself.");
+    setBpmHint(escapeHtml(result.message || "Couldn't find a steady beat: set the BPM yourself."));
+  }
+}
+
+function showPickedFile(file) {
+  els.fileName.textContent = file ? file.name : "";
+  els.fileMeta.textContent = file ? `${formatSize(file.size)} · drop another file to replace it` : "";
+  if (!file) {
+    els.fileName.innerHTML = "Drop a dance video here, or <u>browse</u>";
+    els.fileMeta.textContent = "MP4 or MOV. It uploads right away so the BPM can be detected.";
   }
 }
 
@@ -238,123 +317,176 @@ async function uploadVideo(file, detect) {
 async function onVideoPicked() {
   showError("");
   setBpmHint("");
+  setChip("");
   uploaded = null;
-  els.result.hidden = true;
+  els.resultCard.hidden = true;
   const file = els.video.files && els.video.files[0];
+  showPickedFile(file);
   if (!file) return;
-  if (!useTypedKey()) {
-    setBpmHint("Enter your API key to detect the BPM automatically.");
+  if (!hasKey()) {
+    setChip("Waiting for the API key");
+    openSettings("Add your API key to upload the video and detect its BPM.");
     return;
   }
 
   setBusy(true, "Uploading…");
   try {
     await uploadVideo(file, true);
-    els.progressSection.hidden = true;
   } catch (err) {
-    els.progressSection.hidden = true;
-    showError(err.message || "Something went wrong.");
+    setChip("Upload failed");
+    if (err instanceof KeyError) openSettings(err.message);
+    else showError(err.message || "Something went wrong.");
   } finally {
     setBusy(false);
   }
 }
+els.video.addEventListener("change", onVideoPicked);
 
+// Drag and drop onto the drop zone.
+for (const type of ["dragenter", "dragover"])
+  els.dropzone.addEventListener(type, (e) => {
+    e.preventDefault();
+    if (!busy) els.dropzone.classList.add("dragging");
+  });
+for (const type of ["dragleave", "drop"])
+  els.dropzone.addEventListener(type, () => els.dropzone.classList.remove("dragging"));
+els.dropzone.addEventListener("drop", (e) => {
+  e.preventDefault();
+  if (busy || !e.dataTransfer || e.dataTransfer.files.length === 0) return;
+  els.video.files = e.dataTransfer.files;
+  els.video.dispatchEvent(new Event("change", { bubbles: true }));
+});
+
+// ---- Export progress ----
 // The server's stages after Export, in order: what each says (given done/total, when it counts
 // something) and how much of the progress bar it takes. Saving cutouts only happens when asked for.
 const STAGES = [
-  { status: "queued", share: 0, say: () => "Waiting in the queue…" },
-  { status: "preparing", share: 0.02, say: () => "Getting the video ready…" },
+  { status: "preparing", name: "Getting the video ready", share: 0.02, say: () => "Getting the video ready…" },
   {
     status: "finding-poses",
+    name: "Finding the dancer's poses",
     share: 0.33,
-    say: (d, t) => (t ? `Finding the dancer's poses (${d} / ${t} keyframes)…` : "Finding the dancer's poses…"),
+    say: (d, t) => (t ? `Finding the dancer's poses (${d} / ${t} beats)…` : "Finding the dancer's poses…"),
   },
-  { status: "rendering", share: 0.5, say: (d, t) => (t ? `Rendering frame ${d} / ${t}…` : "Rendering…") },
-  { status: "finishing", share: 0.05, say: () => "Adding the audio and finishing the video…" },
+  {
+    status: "rendering",
+    name: "Rendering the overlays",
+    share: 0.5,
+    say: (d, t) => (t ? `Rendering frame ${d} / ${t}…` : "Rendering…"),
+  },
+  { status: "finishing", name: "Adding the audio", share: 0.05, say: () => "Adding the audio and finishing the video…" },
   {
     status: "saving-cutouts",
+    name: "Saving dancer cutouts",
     share: 0.1,
     cutoutsOnly: true,
     say: (d, t) => (t ? `Saving dancer cutouts (${d} / ${t})…` : "Saving dancer cutouts…"),
   },
 ];
 
-// Label and bar position (0..1) for a job status, given which stages this export goes through.
+const stagesFor = (withCutouts) => STAGES.filter((s) => !s.cutoutsOnly || withCutouts);
+
+// Where a job status sits: its stage index (-1 while queued), its label, and the bar position (0..1).
 function describeStage(job, withCutouts) {
-  const stages = STAGES.filter((s) => s.status !== "queued" && (!s.cutoutsOnly || withCutouts));
-  const totalShare = stages.reduce((sum, s) => sum + s.share, 0);
+  const stages = stagesFor(withCutouts);
   const index = stages.findIndex((s) => s.status === job.status);
-  if (index < 0) {
-    const queued = job.status === "queued";
-    return { label: queued ? STAGES[0].say() : "Working…", fraction: 0 };
-  }
+  if (index < 0) return { index: -1, label: job.status === "queued" ? "Waiting in the queue…" : "Working…", fraction: 0 };
+  const totalShare = stages.reduce((sum, s) => sum + s.share, 0);
   const before = stages.slice(0, index).reduce((sum, s) => sum + s.share, 0);
   const stage = stages[index];
   const within = job.total ? Math.min(1, job.done / job.total) : 0;
   return {
+    index,
     label: `Step ${index + 1} of ${stages.length}: ${stage.say(job.done, job.total)}`,
     fraction: (before + within * stage.share) / totalShare,
   };
 }
 
+function renderStages(withCutouts, activeIndex, allDone = false) {
+  els.stageList.replaceChildren(
+    ...stagesFor(withCutouts).map((stage, i) => {
+      const li = document.createElement("li");
+      li.textContent = stage.name;
+      if (allDone || i < activeIndex) li.className = "done";
+      else if (i === activeIndex) li.className = "active";
+      return li;
+    })
+  );
+}
+
+// ---- Export ----
+function validate() {
+  if (!els.video.files || els.video.files.length === 0) return "Choose a video first.";
+  const bpm = Number(els.bpm.value);
+  if (!Number.isFinite(bpm) || bpm < 20 || bpm > 400) return "BPM must be between 20 and 400.";
+  const start = Number(els.startTime.value);
+  if (!Number.isFinite(start) || start < 0) return "The first beat can't be negative.";
+  return "";
+}
+
 async function runExport(event) {
   event.preventDefault();
   showError("");
-  els.result.hidden = true;
 
   const problem = validate();
   if (problem) return showError(problem);
-  useTypedKey();
+  if (!hasKey()) return openSettings("Add your API key to export.");
 
   const file = els.video.files[0];
+  const opts = currentOptions();
   const options = {
     bpm: Number(els.bpm.value),
     startTime: Number(els.startTime.value),
-    view: {
-      skeleton: els.skeleton.checked,
-      mask: els.mask.checked,
-      split: els.split.checked,
-      holdMask: els.hold.checked,
-      cutout: els.cutout.checked,
-    },
+    view: { skeleton: opts.skeleton, mask: opts.mask, split: opts.split, holdMask: opts.hold, cutout: opts.cutout },
     filename: outputName(els.filename.value),
-    cutouts: els.cutouts.checked,
+    cutouts: opts.cutouts,
   };
 
   setBusy(true);
+  els.resultCard.hidden = true;
+  els.progressCard.hidden = false;
+  renderStages(options.cutouts, -1);
+  els.progress.value = 0;
+  els.statusText.textContent = "Starting…";
+  els.progressCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
   try {
-    // Usually uploaded when it was picked; if not (no key then), upload now without touching the BPM.
-    if (!uploaded || uploaded.file !== file) await uploadVideo(file, false);
-    const { jobId } = uploaded;
-
-    setProgress("Starting export…", 0);
-    await api.startJob(jobId, options);
+    // Usually uploaded when it was picked; if not, upload now without touching the BPM.
+    if (!uploaded || uploaded.file !== file) {
+      els.statusText.textContent = "Uploading the video…";
+      await uploadVideo(file, false);
+    }
+    await api.startJob(uploaded.jobId, options);
 
     // Poll until the job finishes or fails. The bar never goes backwards.
     let shown = 0;
     for (;;) {
-      const job = await api.getJob(jobId);
+      const job = await api.getJob(uploaded.jobId);
       if (job.status === "done") {
-        setProgress("Done", 1);
+        renderStages(options.cutouts, -1, true);
+        els.progress.value = 100;
+        els.statusText.textContent = "Done";
         showResult(job, options.filename);
         return;
       }
       if (job.status === "failed") throw new Error(job.error || "The export failed.");
-      const { label, fraction } = describeStage(job, options.cutouts);
+      const { index, label, fraction } = describeStage(job, options.cutouts);
       shown = Math.max(shown, fraction);
-      setProgress(label, shown);
+      renderStages(options.cutouts, index);
+      els.progress.value = Math.round(shown * 100);
+      els.statusText.textContent = label;
       await sleep(POLL_MS);
     }
   } catch (err) {
-    els.progressSection.hidden = true;
-    showError(err.message || "Something went wrong.");
+    els.progressCard.hidden = true;
+    if (err instanceof KeyError) openSettings(err.message);
+    else showError(err.message || "Something went wrong.");
   } finally {
     setBusy(false);
   }
 }
 
 function showResult(job, filename) {
-  els.preview.src = job.downloadUrl;
+  els.resultVideo.src = job.downloadUrl;
   els.download.href = job.downloadUrl;
   els.download.download = filename;
 
@@ -373,28 +505,13 @@ function showResult(job, filename) {
     els.cutoutGrid.append(link);
   }
   els.cutoutSection.hidden = cutouts.length === 0;
-  els.result.hidden = false;
+  els.resultCard.hidden = false;
+  els.resultCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
 // ---- Start up ----
 currentKey = loadApiKey();
-if (currentKey) els.apiKey.placeholder = "Key saved in this browser";
-if (USE_FAKE_API) {
-  const note = document.createElement("p");
-  note.className = "hint";
-  note.textContent = "Test mode: no server is used. The 'export' is your own file.";
-  els.form.prepend(note);
-}
-els.video.addEventListener("change", onVideoPicked);
-// A key typed after picking the video: upload and detect then.
-els.apiKey.addEventListener("change", () => {
-  if (!busy && !uploaded && els.video.files && els.video.files.length > 0) onVideoPicked();
-});
-// The hold option only means something with the split view.
-const syncSplitOptions = () => {
-  els.hold.disabled = !els.split.checked;
-  els.cutout.disabled = !els.split.checked;
-};
-els.split.addEventListener("change", syncSplitOptions);
-syncSplitOptions();
+updateKeyIndicator();
+if (USE_FAKE_API) setBpmHint("Test mode: no server is used. The export is your own file.");
 els.form.addEventListener("submit", runExport);
+syncOptions();

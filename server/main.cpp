@@ -15,6 +15,11 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <algorithm>
+#include <vector>
+#include <system_error>
+#include <memory>
+#include <filesystem>
 #include <iostream>
 #include <string>
 
@@ -42,6 +47,29 @@ std::string safeFilename(const std::string& raw)
     if (out.empty())
         out = "dance-export";
     return out + ".mp4";
+}
+
+// Sends a file in pieces through a sized content provider, so byte-range requests work: a browser's
+// <video> asks for ranges and won't play otherwise (set_file_content answered those with 416 here).
+void sendFile(httplib::Response& res, const std::filesystem::path& path, const char* contentType)
+{
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    auto file = std::make_shared<std::ifstream>(path, std::ios::binary);
+    if (error || !*file)
+    {
+        res.status = 404;
+        return;
+    }
+    res.set_content_provider(static_cast<size_t>(size), contentType,
+                             [file](size_t offset, size_t length, httplib::DataSink& sink) {
+                                 std::vector<char> buffer(std::min<size_t>(length, 256 * 1024));
+                                 file->clear();
+                                 file->seekg(static_cast<std::streamoff>(offset));
+                                 file->read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+                                 const auto got = file->gcount();
+                                 return got > 0 && sink.write(buffer.data(), static_cast<size_t>(got));
+                             });
 }
 
 void reply(httplib::Response& res, int status, const json& body)
@@ -203,7 +231,7 @@ int main()
             return reply(res, 404, {{"error", "No such cutout"}});
         const std::filesystem::path& file = job->cutoutFiles[static_cast<std::size_t>(n - 1)];
         res.set_header("Content-Disposition", "attachment; filename=\"" + file.filename().string() + "\"");
-        res.set_file_content(file.string(), "image/png");
+        sendFile(res, file, "image/png");
     });
 
     // The finished video. The link is the authorization, since a <video> tag or download link can't
@@ -213,7 +241,7 @@ int main()
         if (!job || job->status != "done")
             return reply(res, 404, {{"error", "No finished file for this job"}});
         res.set_header("Content-Disposition", "attachment; filename=\"" + job->options.filename + "\"");
-        res.set_file_content(jobs.outputPath(job->id).string(), "video/mp4");
+        sendFile(res, jobs.outputPath(job->id), "video/mp4");
     });
 
     std::cout << "Listening on port " << port << "\n";
