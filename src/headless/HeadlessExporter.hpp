@@ -22,6 +22,8 @@ struct ExportOptions
     bool cutout = false;    // split view: show the dancer's own pixels cut out, not the colored mask
     bool original = true;   // show the original video; false: only the processed dancer (mask or cutout)
     bool reframe = false;   // keep the tracked dancer centered and zoomed in (needs tracked poses)
+    bool timeline = false;  // Just Dance-style lane: upcoming poses slide to a ring in the bottom-right corner
+    int laneEvery = 2;      // the lane shows every Nth beat's pose (1, 2 or 4): fewer, slower, spread out
     int paneGap = 8;        // pixels of black between the panes in the split view
 };
 

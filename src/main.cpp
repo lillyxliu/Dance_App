@@ -8,6 +8,7 @@
 #include "PoseCache.hpp"
 #include "PoseExtractor.hpp"
 #include "PoseOverlay.hpp"
+#include "PoseTimeline.hpp"
 #include "ScreenRecorder.hpp"
 #include "TimeFormat.hpp"
 #include "TimelineWidget.hpp"
@@ -16,6 +17,7 @@
 #include "VideoPlayer.hpp"
 
 #include <SFML/Graphics.hpp>
+#include <opencv2/imgproc.hpp>
 #include <imgui-SFML.h>
 #include <imgui.h>
 
@@ -28,6 +30,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace
@@ -275,6 +278,104 @@ private:
     std::jthread worker_; // declared last so it stops and joins before the rest is destroyed
 };
 
+// The pose lane in the live view: PoseTimeline's layout, painted with SFML (the exports paint the same
+// layout with OpenCV). Silhouettes only, so it needs no video frames and stays instant.
+class LiveLane
+{
+public:
+    // Rebuilds the lane's pictures when the poses, the keyframes or the lane's rate have changed.
+    void refresh(const BeatTimeline& beats, const PoseCache& poses, double fps, int frameCount, cv::Size frameSize,
+                 int stride)
+    {
+        const auto key = std::make_tuple(poses.revision(), beats.revision(), stride, frameSize.width, frameSize.height);
+        if (key == key_)
+            return;
+        key_ = key;
+        lane_ = PoseTimeline::build(beats, poses, fps, frameCount, frameSize, stride, false);
+        textures_.clear();
+        textures_.resize(lane_.size());
+        for (std::size_t i = 0; i < lane_.size(); ++i)
+        {
+            const cv::Mat& bgra = lane_.pictogram(i).image.bgra;
+            cv::Mat rgba;
+            cv::cvtColor(bgra, rgba, cv::COLOR_BGRA2RGBA);
+            if (textures_[i].resize({static_cast<unsigned>(rgba.cols), static_cast<unsigned>(rgba.rows)}))
+            {
+                textures_[i].update(rgba.data);
+                textures_[i].setSmooth(true);
+            }
+        }
+    }
+
+    // Paints the lane in the bottom-right corner of `area` (window coordinates) at `now` seconds.
+    void draw(sf::RenderTarget& target, sf::FloatRect area, double now) const
+    {
+        const PoseTimeline::Layout l = lane_.layout({static_cast<int>(area.size.x), static_cast<int>(area.size.y)}, now);
+        if (l.ring == 0)
+            return;
+        const sf::Vector2f origin = area.position + sf::Vector2f(static_cast<float>(l.lane.x), static_cast<float>(l.lane.y));
+        const auto at = [&](float x, float y) { return origin + sf::Vector2f(x, y); };
+        const float h = static_cast<float>(l.lane.height);
+        const sf::Color accent(236, 60, 156);
+
+        sf::RectangleShape bar({static_cast<float>(l.lane.width), h});
+        bar.setPosition(origin);
+        bar.setFillColor(sf::Color(22, 16, 28, 158));
+        target.draw(bar);
+
+        const sf::Vector2f ring(static_cast<float>(l.target.x), static_cast<float>(l.target.y));
+        sf::RectangleShape track({static_cast<float>(l.lane.width) - h * 0.25f - ring.x, 1.f});
+        track.setPosition(at(ring.x, ring.y));
+        track.setFillColor(sf::Color(120, 110, 120));
+        target.draw(track);
+        const float tick = std::max(3.f, h * 0.07f);
+        for (const int x : l.ticks)
+        {
+            sf::RectangleShape t({2.f, 2.f * tick});
+            t.setPosition(at(static_cast<float>(x) - 1.f, ring.y - tick));
+            t.setFillColor(sf::Color(170, 160, 170));
+            target.draw(t);
+        }
+
+        if (l.glow > 0.0)
+        {
+            const float r = static_cast<float>(l.ring) + h * 0.06f;
+            sf::CircleShape lit(r);
+            lit.setOrigin({r, r});
+            lit.setPosition(at(ring.x, ring.y));
+            lit.setFillColor(sf::Color(accent.r, accent.g, accent.b, static_cast<std::uint8_t>(140 * l.glow)));
+            target.draw(lit);
+        }
+        sf::CircleShape circle(static_cast<float>(l.ring));
+        circle.setOrigin({static_cast<float>(l.ring), static_cast<float>(l.ring)});
+        circle.setPosition(at(ring.x, ring.y));
+        circle.setFillColor(sf::Color::Transparent);
+        circle.setOutlineThickness(-(2.f + 3.f * static_cast<float>(l.glow)));
+        circle.setOutlineColor(l.glow > 0.0 ? accent : sf::Color::White);
+        target.draw(circle);
+
+        // The poses, kept inside the lane.
+        PaneClip clip(target, {origin, {static_cast<float>(l.lane.width), h}});
+        for (const PoseTimeline::Layout::Item& item : l.items)
+        {
+            const sf::Texture& texture = textures_[item.pictogram];
+            if (texture.getSize().x == 0)
+                continue;
+            sf::Sprite sprite(texture);
+            sprite.setPosition(at(static_cast<float>(item.rect.x), static_cast<float>(item.rect.y)));
+            sprite.setScale({static_cast<float>(item.rect.width) / texture.getSize().x,
+                             static_cast<float>(item.rect.height) / texture.getSize().y});
+            sprite.setColor(sf::Color(255, 255, 255, static_cast<std::uint8_t>(255 * item.opacity)));
+            target.draw(sprite);
+        }
+    }
+
+private:
+    PoseTimeline lane_;
+    std::vector<sf::Texture> textures_;
+    std::tuple<unsigned, unsigned, int, int, int> key_{~0u, ~0u, 0, 0, 0};
+};
+
 // A UTF-8 path as a filesystem path, and back.
 std::filesystem::path toPath(const std::string& utf8)
 {
@@ -314,6 +415,9 @@ int main(int argc, char* argv[])
     // skeleton and mask are showSkeleton and showMask.
     bool mainVideo = true;
     bool reframeMain = false;
+    bool showLane = false;   // the Just Dance-style pose lane over the video (and in exports)
+    int laneStride = 2;      // the lane shows every Nth beat's pose
+    LiveLane liveLane;
     bool paneVideo = false;
     bool paneMask = true;
     bool paneCutout = false; // the mask is drawn as the dancer's own pixels, cut out of the frame
@@ -452,7 +556,8 @@ int main(int argc, char* argv[])
         if (auto path = saveVideoFileDialog(window.getNativeHandle(), fileStem(player.path()) + " - export.mp4",
                                             "Export Video As"))
         {
-            const VideoExporter::View view{showSkeleton, showMask, showSplit, holdSplitMask, paneCutout};
+            const VideoExporter::View view{showSkeleton, showMask, showSplit, holdSplitMask, paneCutout, showLane,
+                                           laneStride};
             videoExporter.start(player.path(), *path, view, beats); // a failure shows in the export row
         }
         deltaClock.restart();
@@ -555,6 +660,9 @@ int main(int argc, char* argv[])
                     break;
                 case sf::Keyboard::Key::P:
                     detectPoses();
+                    break;
+                case sf::Keyboard::Key::L:
+                    showLane = !showLane;
                     break;
                 case sf::Keyboard::Key::B:
                     if (player.isOpen() && !bpmDetection.isRunning())
@@ -877,6 +985,22 @@ int main(int argc, char* argv[])
             ImGui::Checkbox("Reframe##main", &reframeMain);
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("%s", reframeTip);
+            ImGui::SameLine();
+            ImGui::Checkbox("Pose lane (L)", &showLane);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Like Just Dance: the coming poses slide along a lane in the bottom-right corner and\n"
+                                  "reach the ring on their beat. Exports include it. Right-click a keyframe on the\n"
+                                  "timeline to leave its pose off the lane.");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(118.f);
+            const char* strides[] = {"Every beat", "Every 2nd beat", "Every 4th beat"};
+            int strideIndex = laneStride == 1 ? 0 : laneStride == 2 ? 1 : 2;
+            ImGui::BeginDisabled(!showLane);
+            if (ImGui::Combo("##lanestride", &strideIndex, strides, 3))
+                laneStride = strideIndex == 0 ? 1 : strideIndex == 1 ? 2 : 4;
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("How many poses the lane shows: fewer means they're spread out and move more slowly");
             ImGui::SameLine(0.f, 28.f);
             ImGui::BeginDisabled(!showSplit);
             ImGui::TextUnformatted("Split pane:");
@@ -1126,6 +1250,14 @@ int main(int argc, char* argv[])
                                             : holdSplitMask ? "No mask for this keyframe yet"
                                                             : "No mask on this frame");
                 panes.push_back(recordWholePanes ? rightPane : videoRect(player, rightPane));
+            }
+            // The pose lane, over the video in the main view (recordings include it).
+            if (showLane)
+            {
+                liveLane.refresh(beats, poses, player.fps(), player.frameCount(),
+                                 {static_cast<int>(player.frameSize().x), static_cast<int>(player.frameSize().y)}, laneStride);
+                if (const auto area = video.findIntersection(leftPane))
+                    liveLane.draw(window, *area, displayedFrameTime());
             }
             // Before ImGui renders, so the recording only has the panes (no UI, hints or flash).
             if (!screenRecorder.capture(window, panes, player))

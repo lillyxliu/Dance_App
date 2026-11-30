@@ -39,6 +39,7 @@ bool VideoExporter::start(const std::string& videoPath, const std::string& outPa
     cutoutOverlay_.invalidate();
     cutout_.reset();
     cutoutFrame_ = -1;
+    timeline_.reset();
 
     // Read the first frame now: it gives the output size.
     if (!capture_.open(videoPath, cv::CAP_FFMPEG) || !capture_.read(frameBgr_) || frameBgr_.empty())
@@ -105,6 +106,14 @@ void VideoExporter::update(const PoseCache& poses)
     }
     if (!rendering_)
         return;
+
+    // The pose lane's pictures: the real dancer when the split pane shows cutouts, else silhouettes.
+    if (view_.timeline && !timeline_)
+    {
+        const sf::Vector2u size = frameTexture_.getSize();
+        timeline_ = PoseTimeline::build(beats_, poses, fps_, total_, {static_cast<int>(size.x), static_cast<int>(size.y)},
+                                        view_.laneStride, view_.cutout, sourcePath_);
+    }
 
     const auto deadline = std::chrono::steady_clock::now() + kSliceBudget;
     bool more = true;
@@ -220,5 +229,8 @@ cv::Mat VideoExporter::render(int index, const PoseCache& poses)
                              const_cast<std::uint8_t*>(image.getPixelsPtr()));
     cv::Mat bgr;
     cv::cvtColor(canvasRgba, bgr, cv::COLOR_RGBA2BGR);
+    // The pose lane, over the video (the left pane).
+    if (timeline_)
+        timeline_->draw(bgr, index / fps_, cv::Rect(0, 0, static_cast<int>(size.x), static_cast<int>(size.y)));
     return bgr;
 }

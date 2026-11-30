@@ -48,6 +48,8 @@ add_executable(DanceServer
     ../src/Cutout.cpp
     ../src/CutoutExporter.cpp
     ../src/DancerCamera.cpp
+    ../src/PoseTimeline.cpp
+    ../src/ZipWriter.cpp
 )
 target_include_directories(DanceServer PRIVATE ../src)
 target_link_libraries(DanceServer PRIVATE

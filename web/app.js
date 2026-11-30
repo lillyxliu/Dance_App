@@ -31,7 +31,10 @@ const els = {
   bpmHint: $("bpm-hint"),
   skeleton: $("opt-skeleton"),
   mask: $("opt-mask"),
-  split: $("opt-split"),
+  layoutDancer: $("layout-dancer"),
+  layoutSplit: $("layout-split"),
+  layoutVideo: $("layout-video"),
+  laneOptions: $("lane-options"),
   hold: $("opt-hold"),
   paneMask: $("pane-mask"),
   cutout: $("pane-cutout"),
@@ -57,6 +60,8 @@ const els = {
   resultVideo: $("result-video"),
   download: $("download"),
   cutoutSection: $("cutouts"),
+  downloadAll: $("download-all"),
+  timeline: $("opt-timeline"),
   cutoutGrid: $("cutout-grid"),
 };
 
@@ -254,24 +259,30 @@ function currentOptions() {
   return {
     skeleton: els.skeleton.checked,
     mask: els.mask.checked,
-    split: els.split.checked,
+    // Layout: the dancer alone, side by side with the video, or the video alone.
+    layout: els.layoutDancer.checked ? "dancer" : els.layoutVideo.checked ? "video" : "split",
+    laneEvery: Number(document.querySelector('input[name="lane-every"]:checked')?.value || 2),
     hold: els.hold.checked,
     cutout: els.cutout.checked,
     cutouts: els.cutouts.checked,
     track: els.track.checked,
+    timeline: els.timeline.checked,
   };
 }
 
-// The skeleton and tint are drawn on the original video, which only shows in the split view.
+// The skeleton and tint are drawn on the original video, which the Dancer layout leaves out.
 function syncOptions() {
-  const split = els.split.checked;
-  els.skeleton.disabled = !split;
-  els.mask.disabled = !split;
-  els.extrasNote.hidden = split;
-  if (window.renderPreview) window.renderPreview(currentOptions());
+  const opts = currentOptions();
+  const original = opts.layout !== "dancer";
+  els.skeleton.disabled = !original;
+  els.mask.disabled = !original;
+  els.extrasNote.hidden = original;
+  els.laneOptions.hidden = !opts.timeline;
+  if (window.renderPreview) window.renderPreview(opts);
   updateEstimate();
 }
-for (const input of [els.skeleton, els.mask, els.split, els.hold, els.paneMask, els.cutout, els.cutouts, els.track])
+for (const input of [els.skeleton, els.mask, els.layoutDancer, els.layoutSplit, els.layoutVideo, els.hold, els.paneMask,
+                     els.cutout, els.cutouts, els.track, els.timeline, ...document.querySelectorAll('input[name="lane-every"]')])
   input.addEventListener("change", syncOptions);
 
 // ---- Beat ----
@@ -465,7 +476,9 @@ function requestOptions() {
     bpm: Number(els.bpm.value),
     startTime: Number(els.startTime.value),
     // The processed dancer always shows; the split view adds the original video beside it.
-    view: { skeleton: opts.skeleton, mask: opts.mask, split: true, original: opts.split, holdMask: opts.hold, cutout: opts.cutout },
+    // The server draws the dancer pane when split is set or the video is left out.
+    view: { skeleton: opts.skeleton, mask: opts.mask, split: opts.layout !== "video", original: opts.layout !== "dancer",
+            holdMask: opts.hold, cutout: opts.cutout, timeline: opts.timeline, laneEvery: opts.laneEvery },
     filename: outputName(els.filename.value),
     cutouts: opts.cutouts,
     track: opts.track,
@@ -482,8 +495,9 @@ const COST = {
   followPerFrame: (px) => 0.006 + 0.045e-6 * px, // pose tracking: grows with the frame size
   renderPerFrame: (px, view) =>
     0.0025 +
-    (view.cutout ? 0.002e-6 : 0.021e-6) * px + // the processed pane: the colored mask is the costly one
-    (view.original && view.mask ? 0.021e-6 * px : 0), // the tint over the video
+    (view.split || !view.original ? (view.cutout ? 0.002e-6 : 0.021e-6) * px : 0) + // the dancer pane: the colored mask costs most
+    (view.original && view.mask ? 0.021e-6 * px : 0) + // the tint over the video
+    (view.timeline ? 0.0012 : 0), // the pose timeline's lane
   finishingPerSecond: () => 0.015, // adding the audio
   cutoutPerBeat: () => 0.012,
 };
@@ -502,7 +516,9 @@ function planStages(options) {
   const plan = [{ status: "preparing", seconds: COST.preparing() }];
   if (options.track) plan.push({ status: "following-dancer", seconds: spanFrames * COST.followPerFrame(px) });
   else plan.push({ status: "finding-poses", seconds: beats * COST.findPosesPerBeat() });
-  plan.push({ status: "rendering", seconds: frames * COST.renderPerFrame(px, options.view) });
+  // The timeline's pictograms are made before the first frame: real-dancer ones read each beat's frame.
+  const pictograms = options.view.timeline ? beats * (options.view.cutout ? 0.02 : 0.006) : 0;
+  plan.push({ status: "rendering", seconds: frames * COST.renderPerFrame(px, options.view) + pictograms });
   plan.push({ status: "finishing", seconds: duration * COST.finishingPerSecond() });
   if (options.cutouts) plan.push({ status: "saving-cutouts", seconds: beats * COST.cutoutPerBeat() });
   return plan;
@@ -649,6 +665,11 @@ function showResult(job, filename) {
     els.cutoutGrid.append(link);
   }
   els.cutoutSection.hidden = cutouts.length === 0;
+  els.downloadAll.hidden = !job.cutoutsZip;
+  if (job.cutoutsZip) {
+    els.downloadAll.href = job.cutoutsZip;
+    els.downloadAll.download = filename.replace(/\.mp4$/i, "") + "-cutouts.zip";
+  }
   els.resultCard.hidden = false;
   els.resultCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }

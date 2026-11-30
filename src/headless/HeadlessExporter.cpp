@@ -5,6 +5,7 @@
 #include "DancerCamera.hpp"
 #include "HeadlessRender.hpp"
 #include "Mp4Writer.hpp"
+#include "PoseTimeline.hpp"
 
 #include <opencv2/imgproc.hpp>
 #include <opencv2/videoio.hpp>
@@ -156,6 +157,15 @@ ExportResult exportVideo(const std::string& videoPath, const std::string& outPat
         return cv::Rect(cvRound(shot->x), cvRound(shot->y), cvRound(shot->width), cvRound(shot->height));
     };
 
+    // The pose lane (Just Dance-style), over the original video, or over the dancer when that's all the
+    // export shows. Its pictures are the real dancer when the dancer shows as a cutout, else silhouettes.
+    std::optional<PoseTimeline> timeline;
+    if (options.timeline)
+        timeline = PoseTimeline::build(beats, poses, fps, total, frameSize, options.laneEvery, options.cutout, videoPath);
+    const cv::Rect laneArea = options.original || !processedPane
+                                  ? cv::Rect(0, 0, frameSize.width, frameSize.height)
+                                  : cv::Rect(canvasSize.width - frameSize.width, 0, frameSize.width, frameSize.height);
+
     // The split pane's cutout: made from the frame its pose is on. When holding, that's the last keyframe,
     // which the export passed earlier, so its cutout is kept until the next keyframe replaces it.
     std::optional<Cutout> cutout;
@@ -188,7 +198,10 @@ ExportResult exportVideo(const std::string& videoPath, const std::string& outPat
                 splitCutout = &*cutout;
         }
 
-        writer.write(renderFrame(frame, index, options, beats, poses, canvasSize, fps, total, splitCutout, place), 1);
+        cv::Mat canvas = renderFrame(frame, index, options, beats, poses, canvasSize, fps, total, splitCutout, place);
+        if (timeline)
+            timeline->draw(canvas, index / fps, laneArea);
+        writer.write(canvas, 1);
         result.frames = index + 1;
         if (progress)
             progress(result.frames, total);

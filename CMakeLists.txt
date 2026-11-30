@@ -63,6 +63,7 @@ add_executable(Dance_App
     src/BpmDetector.cpp
     src/Cutout.cpp
     src/CutoutExporter.cpp
+    src/PoseTimeline.cpp
     src/DancerCamera.cpp
 )
 
@@ -84,6 +85,11 @@ target_link_libraries(Dance_App PRIVATE
 
 if(WIN32)
     target_link_libraries(Dance_App PRIVATE comdlg32)
+    # Release builds are the downloadable app (tools/package_desktop.ps1): a windowed app with no console
+    # behind it. Debug builds keep the console for log output. SFML::Main supplies the WinMain a windowed
+    # app starts from, which calls main() as usual.
+    set_target_properties(Dance_App PROPERTIES WIN32_EXECUTABLE $<CONFIG:Release>)
+    target_link_libraries(Dance_App PRIVATE SFML::Main)
 endif()
 
 # Ship the pose models next to the exe so its folder works on its own.
@@ -159,6 +165,7 @@ add_executable(VideoExporterTests
     tests/VideoExporterTests.cpp
     src/VideoExporter.cpp
     src/Cutout.cpp
+    src/PoseTimeline.cpp
     src/AudioMux.cpp
     src/Mp4Writer.cpp
     src/PoseOverlay.cpp
@@ -178,6 +185,7 @@ add_executable(HeadlessExporterTests
     src/headless/HeadlessExporter.cpp
     src/headless/HeadlessRender.cpp
     src/Cutout.cpp
+    src/PoseTimeline.cpp
     src/DancerCamera.cpp
     src/CutoutExporter.cpp
     src/AudioMux.cpp

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <set>
 #include <vector>
 
 // One keyframe per beat. Later steps extract a pose at each keyframe's time.
@@ -9,6 +10,7 @@ struct Keyframe
     int beat = 0;       // 0-based beat index counted from the start beat
     double time = 0.0;  // seconds into the video
     bool moved = false; // user dragged it off the BPM grid
+    bool onLane = true; // its pose shows on the pose timeline lane (switched off from its menu)
 };
 
 // A BPM grid laid over the video: keyframes default to start + beat * (60 / bpm).
@@ -34,6 +36,12 @@ public:
     void resetAllKeyframes();
     // Make keyframe `index` the new start beat (count 1); earlier beats are dropped.
     void makeStartBeat(int index);
+    // Show or hide keyframe `index`'s pose on the pose timeline lane. Remembered per beat, like moves.
+    void setOnLane(int index, bool on);
+    int offLaneCount() const { return static_cast<int>(offLane_.size()); }
+    // Changes whenever the keyframes do (BPM, start, moves, lane switches), so anything worked out from
+    // them can tell when it's out of date.
+    unsigned revision() const { return revision_; }
 
     double bpm() const { return bpm_; }
     double startTime() const { return startTime_; }
@@ -55,5 +63,7 @@ private:
     double bpm_ = 120.0;
     double startTime_ = 0.0;
     std::map<int, double> offsets_; // beat index -> manual offset from its grid time
+    std::set<int> offLane_;         // beat indices hidden from the pose lane
+    unsigned revision_ = 0;
     std::vector<Keyframe> keyframes_;
 };

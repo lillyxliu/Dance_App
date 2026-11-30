@@ -19,6 +19,10 @@ struct Cutout
 // (only keyframes keep theirs) or the mask is empty.
 std::optional<Cutout> makeCutout(const cv::Mat& frameBgr, const Pose& pose);
 
+// The dancer as a solid figure in `colorBgr`, shaded by depth (nearer limbs brighter), with the mask as
+// the transparency: a pictogram. Needs only the pose (its mask), not the video frame it was found on.
+std::optional<Cutout> makeSilhouette(const Pose& pose, cv::Size frameSize, cv::Scalar colorBgr);
+
 // Blends the cutout into `bgr` (8-bit, 3 channels), placed where it was in its frame, with that frame
-// shown at `video` (pixels; it may be scaled). Anything outside `bgr` is clipped.
-void drawCutout(cv::Mat& bgr, const Cutout& cutout, cv::Rect video);
+// shown at `video` (pixels; it may be scaled), at `opacity` (0..1). Anything outside `bgr` is clipped.
+void drawCutout(cv::Mat& bgr, const Cutout& cutout, cv::Rect video, float opacity = 1.f);

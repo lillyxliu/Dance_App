@@ -143,18 +143,56 @@
     if (y - 8 < fontSize) t.setAttribute("y", y + h + fontSize);
   }
 
+  // The Just Dance-style lane (same layout as the export's, src/PoseTimeline.cpp): the next poses on their
+  // way right to left, the first one hitting the target ring on its beat.
+  // `left`/`width`: the pane it's drawn over (the video when it's shown, else the dancer).
+  function poseLane(svg, left, width, options) {
+    const margin = Math.max(8, 0.03 * Math.min(width, H));
+    const laneW = width < 560 ? width - 2 * margin : width * 0.5;
+    const laneH = Math.min(H * 0.2, laneW * 0.42);
+    const x = left + width - margin - laneW, y = H - margin - laneH;
+    const g = el("g", {}, svg);
+    el("rect", { x, y, width: laneW, height: laneH, rx: laneH / 5, fill: "rgb(22,16,28)", "fill-opacity": 0.62 }, g);
+    const tx = x + laneH * 0.55, cy = y + laneH / 2;
+    const travel = laneW - laneH * 0.5 - laneH * 0.55;
+    const perBeat = travel / 3;
+    el("line", { x1: tx, y1: cy, x2: x + laneW - laneH * 0.25, y2: cy, stroke: "rgb(120,110,120)", "stroke-width": 1.5 }, g);
+    for (let b = 0; b <= 3; b++) {
+      const bx = tx + (b + 0.05) * perBeat;
+      el("line", { x1: bx, y1: cy - laneH * 0.07, x2: bx, y2: cy + laneH * 0.07, stroke: "rgb(170,160,170)", "stroke-width": 2.5 }, g);
+    }
+    // The ring, glowing: a pose is right on it.
+    el("circle", { cx: tx, cy, r: laneH * 0.46, fill: MASK_COLOR, "fill-opacity": 0.5 }, g);
+    el("circle", { cx: tx, cy, r: laneH * 0.40, fill: "none", stroke: MASK_COLOR, "stroke-width": 4 }, g);
+    // Poses at 0.05, 1.05 and 2.05 beats away, the farthest first.
+    const poses = [[2.05, D.keyframe, 0.8], [1.05, D.current, 1], [0.05, D.keyframe, 1]];
+    for (const [beats, frame, opacity] of poses) {
+      const xs = frame.outline.map((p) => p[0] * W), ys = frame.outline.map((p) => p[1] * H);
+      const bx = Math.min(...xs), by = Math.min(...ys), bw = Math.max(...xs) - bx, bh = Math.max(...ys) - by;
+      const scale = (laneH * 0.84 * (beats < 0.1 ? 1.1 : 1)) / bh;
+      const cx = tx + beats * perBeat;
+      const picto = el("g", { opacity, transform: `translate(${cx - (bw * scale) / 2},${cy - (bh * scale) / 2}) scale(${scale}) translate(${-bx},${-by})` }, g);
+      const key = frame === D.keyframe ? "keyframe" : "current";
+      if (options.cutout) drawCutout(picto, frame, `clip-${key}`);
+      else el("path", { d: outlinePath(frame), fill: "url(#mask-shade)" }, picto);
+    }
+  }
+
   window.renderPreview = function renderPreview(options) {
     const svg = document.getElementById("preview-svg");
     if (!svg || !D) return;
     svg.replaceChildren();
-    // The processed dancer always shows; the split view puts the original video beside it.
-    const width = options.split ? 2 * W + GAP : W;
+    // Layout: the dancer alone, side by side with the video, or the video alone.
+    const original = options.layout !== "dancer";
+    const processed = options.layout !== "video";
+    const both = original && processed;
+    const width = both ? 2 * W + GAP : W;
     svg.setAttribute("viewBox", `0 0 ${width} ${H}`);
     definitions(svg);
-    const fontSize = options.split ? 22 : 17;
+    const fontSize = both ? 22 : 17;
 
-    // Left (split view only): the video, with the tint and skeleton over it.
-    if (options.split) {
+    // The video, with the tint and skeleton over it.
+    if (original) {
       const left = el("g", { "clip-path": "url(#pane-round)" }, svg);
       el("image", { href: D.current.image, width: W, height: H, preserveAspectRatio: "none" }, left);
       if (options.mask) el("path", { d: outlinePath(D.current), fill: MASK_COLOR, "fill-opacity": 0.45 }, left);
@@ -163,17 +201,23 @@
     }
 
     // The dancer alone, from this frame or (holding) from the last beat.
-    const pane = el("g", { transform: `translate(${options.split ? W + GAP : 0}, 0)` }, svg);
-    const inner = el("g", { "clip-path": "url(#pane-round)" }, pane);
-    el("rect", { width: W, height: H, fill: "#000" }, inner);
-    const key = options.hold ? "keyframe" : "current";
-    if (options.cutout) drawCutout(inner, D[key], `clip-${key}`);
-    else drawColoredMask(inner, D[key], `clip-${key}`);
-    const what = options.cutout ? "Cutout" : "Mask";
-    label(inner, options.hold ? `${what} · held` : what, fontSize);
+    let inner = null;
+    if (processed) {
+      const pane = el("g", { transform: `translate(${both ? W + GAP : 0}, 0)` }, svg);
+      inner = el("g", { "clip-path": "url(#pane-round)" }, pane);
+      el("rect", { width: W, height: H, fill: "#000" }, inner);
+      const key = options.hold ? "keyframe" : "current";
+      if (options.cutout) drawCutout(inner, D[key], `clip-${key}`);
+      else drawColoredMask(inner, D[key], `clip-${key}`);
+      const what = options.cutout ? "Cutout" : "Mask";
+      label(inner, options.hold ? `${what} · held` : what, fontSize);
+    }
 
     // Following the dancer: a camera frame around them, which moves and zooms to keep them centered.
-    if (options.track) cameraFrame(options.split ? el("g", {}, svg) : inner, D.current, fontSize);
+    if (options.track) cameraFrame(original ? el("g", {}, svg) : inner, D.current, fontSize);
+
+    // The pose timeline, over the video (or over the dancer when the video isn't shown).
+    if (options.timeline) poseLane(svg, 0, W, options);
 
     const cutoutStrip = document.getElementById("cutout-strip");
     cutoutStrip.hidden = !options.cutouts;

@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=7">
+  <link rel="stylesheet" href="style.css?v=9">
 </head>
 <body>
   <header class="topbar">
@@ -74,6 +74,12 @@
       <section class="card">
         <h2 class="card-title"><span class="step-no">3</span> Overlays &amp; extras</h2>
         <div class="toggles">
+          <span class="sub-label" id="layout-label">Layout</span>
+          <div class="segmented" role="radiogroup" aria-labelledby="layout-label">
+            <label><input type="radio" name="layout" id="layout-dancer" value="dancer"><span>Dancer</span></label>
+            <label><input type="radio" name="layout" id="layout-split" value="split" checked><span>Side by side</span></label>
+            <label><input type="radio" name="layout" id="layout-video" value="video"><span>Video</span></label>
+          </div>
           <span class="sub-label" id="pane-label">Dancer shows as</span>
           <div class="segmented" role="radiogroup" aria-labelledby="pane-label">
             <label><input type="radio" name="pane-style" id="pane-mask" value="mask" checked><span>Colored mask</span></label>
@@ -82,18 +88,26 @@
           <label class="toggle">
             <input id="opt-hold" type="checkbox" checked>
             <span class="switch"></span>
-            <span class="toggle-text"><strong>Hold each beat</strong></span>
-          </label>
-          <label class="toggle">
-            <input id="opt-split" type="checkbox" checked>
-            <span class="switch"></span>
-            <span class="toggle-text"><strong>Split view</strong><small>Show the original video beside it</small></span>
+            <span class="toggle-text"><strong>Hold each beat</strong><small>On split panel view, the pose cutout is held for the whole beat</small></span>
           </label>
           <label class="toggle">
             <input id="opt-track" type="checkbox">
             <span class="switch"></span>
-            <span class="toggle-text"><strong>Follow the dancer</strong><small>The camera tracks and zooms in on one dancer as they move. Slower.</small></span>
+            <span class="toggle-text"><strong>Follow the dancer</strong><small>The camera tracks and zooms in on one dancer as they move: slower, but better results</small></span>
           </label>
+          <label class="toggle">
+            <input id="opt-timeline" type="checkbox">
+            <span class="switch"></span>
+            <span class="toggle-text"><strong>Pose timeline</strong><small>Upcoming poses slide to the beat over the video</small></span>
+          </label>
+          <div id="lane-options" class="sub-options">
+            <span class="sub-label" id="lane-label">Poses on the lane</span>
+            <div class="segmented" role="radiogroup" aria-labelledby="lane-label">
+              <label><input type="radio" name="lane-every" id="lane-1" value="1"><span>Every beat</span></label>
+              <label><input type="radio" name="lane-every" id="lane-2" value="2" checked><span>Every 2nd</span></label>
+              <label><input type="radio" name="lane-every" id="lane-4" value="4"><span>Every 4th</span></label>
+            </div>
+          </div>
 
           <details class="extras">
             <summary>Extra options</summary>
@@ -109,7 +123,7 @@
                 <span class="switch"></span>
                 <span class="toggle-text"><strong>Mask tint</strong></span>
               </label>
-              <p id="extras-note" class="help" hidden>Turn on Split view to show the original video.</p>
+              <p id="extras-note" class="help" hidden>Choose Side by side or Video to show the original video.</p>
               <label class="toggle">
                 <input id="opt-cutouts" type="checkbox">
                 <span class="switch"></span>
@@ -164,7 +178,10 @@
         <video id="result-video" controls playsinline></video>
         <a id="download" class="primary button" download>Download MP4</a>
         <div id="cutouts" hidden>
-          <h3>Dancer cutouts</h3>
+          <div class="cutouts-head">
+            <h3>Dancer cutouts</h3>
+            <a id="download-all" class="ghost button small" download>Download all (ZIP)</a>
+          </div>
           <div id="cutout-grid" class="cutout-grid"></div>
         </div>
       </section>
@@ -188,7 +205,7 @@
   </dialog>
 
   <script src="preview-data.js?v=2"></script>
-  <script src="preview.js?v=4"></script>
-  <script src="app.js?v=4"></script>
+  <script src="preview.js?v=6"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>

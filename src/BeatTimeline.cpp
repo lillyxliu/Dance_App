@@ -16,6 +16,7 @@ void BeatTimeline::reset(double duration)
     duration_ = std::max(duration, 0.0);
     startTime_ = 0.0;
     offsets_.clear();
+    offLane_.clear();
     rebuild();
 }
 
@@ -77,6 +78,23 @@ void BeatTimeline::makeStartBeat(int index)
         if (beat > index)
             shifted[beat - index] = offset;
     offsets_ = std::move(shifted);
+    std::set<int> shiftedOff;
+    for (const int beat : offLane_)
+        if (beat >= index)
+            shiftedOff.insert(beat - index);
+    offLane_ = std::move(shiftedOff);
+    rebuild();
+}
+
+void BeatTimeline::setOnLane(int index, bool on)
+{
+    if (index < 0 || index >= static_cast<int>(keyframes_.size()))
+        return;
+    const int beat = keyframes_[index].beat;
+    if (on)
+        offLane_.erase(beat);
+    else
+        offLane_.insert(beat);
     rebuild();
 }
 
@@ -89,6 +107,7 @@ int BeatTimeline::keyframeAt(double seconds) const
 
 void BeatTimeline::rebuild()
 {
+    ++revision_;
     keyframes_.clear();
     if (duration_ <= 0.0)
         return;
@@ -105,6 +124,6 @@ void BeatTimeline::rebuild()
         if (!keyframes_.empty())
             time = std::max(time, keyframes_.back().time + kMinGap);
         time = std::min(time, duration_);
-        keyframes_.push_back({beat, time, it != offsets_.end()});
+        keyframes_.push_back({beat, time, it != offsets_.end(), !offLane_.contains(beat)});
     }
 }

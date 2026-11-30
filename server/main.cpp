@@ -8,6 +8,7 @@
 //   DANCE_MODELS_DIR folder with the BlazePose ONNX models (default "models")
 
 #include "JobService.hpp"
+#include "ZipWriter.hpp"
 
 #include <httplib.h>
 #include <opencv2/videoio.hpp>
@@ -167,6 +168,8 @@ int main()
             options.view.holdMask = view.value("holdMask", false);
             options.view.cutout = view.value("cutout", false);
             options.view.original = view.value("original", true);
+            options.view.timeline = view.value("timeline", false);
+            options.view.laneEvery = std::clamp(view.value("laneEvery", 2), 1, 8);
             options.filename = safeFilename(body.value("filename", std::string{}));
             options.cutouts = body.value("cutouts", false);
             options.track = body.value("track", false);
@@ -205,6 +208,8 @@ int main()
                 cutouts.push_back({{"url", baseUrl(req) + "/files/" + job->id + "/cutouts/" + std::to_string(i + 1)},
                                    {"name", job->cutoutFiles[i].filename().string()}});
             body["cutouts"] = cutouts;
+            if (!job->cutoutFiles.empty())
+                body["cutoutsZip"] = baseUrl(req) + "/files/" + job->id + "/cutouts.zip";
         }
         reply(res, 200, body);
     });
@@ -238,6 +243,22 @@ int main()
             return reply(res, 200, {{"bpm", nullptr}, {"message", message}, {"video", video}});
         reply(res, 200, {{"bpm", estimate->bpm}, {"firstBeat", estimate->firstBeat},
                          {"confidence", estimate->confidence}, {"video", video}});
+    });
+
+    // Every cutout at once, as a .zip (named after the video).
+    server.Get("/files/:id/cutouts.zip", [&](const httplib::Request& req, httplib::Response& res) {
+        const auto job = jobs.find(req.path_params.at("id"));
+        if (!job || job->status != "done" || job->cutoutFiles.empty())
+            return reply(res, 404, {{"error", "No cutouts for this job"}});
+        std::vector<ZipEntry> entries;
+        for (const auto& file : job->cutoutFiles)
+        {
+            std::ifstream in(file, std::ios::binary);
+            entries.push_back({file.filename().string(), std::string(std::istreambuf_iterator<char>(in), {})});
+        }
+        const std::string stem = job->options.filename.substr(0, job->options.filename.size() - 4); // drop .mp4
+        res.set_header("Content-Disposition", "attachment; filename=\"" + stem + "-cutouts.zip\"");
+        res.set_content(makeZip(entries), "application/zip");
     });
 
     // One keyframe's dancer cutout (a transparent PNG). Like the video's link, the link is the authorization.
