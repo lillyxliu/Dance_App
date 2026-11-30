@@ -66,18 +66,23 @@ void drawSkeleton(cv::Mat& bgr, const Pose& pose, cv::Point origin, cv::Size siz
 
 void drawMask(cv::Mat& bgr, const Pose& pose, cv::Rect roi, float opacity)
 {
-    roi &= cv::Rect(0, 0, bgr.cols, bgr.rows);
-    if (!pose.detected || pose.mask.empty() || roi.empty())
+    // `roi` is where the whole frame is shown; it may reach past `bgr` (a zoomed-in camera), so only the
+    // visible part is drawn, but the mask is mapped against the whole of `roi`.
+    const cv::Rect visible = roi & cv::Rect(0, 0, bgr.cols, bgr.rows);
+    if (!pose.detected || pose.mask.empty() || visible.empty())
         return;
-    const cv::Size size = roi.size();
+    const cv::Size size = visible.size();
 
     // Map the 256x256 crop-space mask and its depth shade onto the region, as MaskOverlay::draw does.
     cv::Matx23f maskToPixels = pose.maskToFrame;
     for (int c = 0; c < 3; ++c)
     {
-        maskToPixels(0, c) *= static_cast<float>(size.width);
-        maskToPixels(1, c) *= static_cast<float>(size.height);
+        maskToPixels(0, c) *= static_cast<float>(roi.width);
+        maskToPixels(1, c) *= static_cast<float>(roi.height);
     }
+    maskToPixels(0, 2) += static_cast<float>(roi.x - visible.x);
+    maskToPixels(1, 2) += static_cast<float>(roi.y - visible.y);
+    roi = visible;
     cv::Matx23f shadeToPixels = maskToPixels;
     for (int r = 0; r < 2; ++r)
         for (int c = 0; c < 2; ++c)

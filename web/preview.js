@@ -98,25 +98,6 @@
     el("rect", { width: W, height: H, rx: 16 }, pane);
   }
 
-  // A row of beats with the playhead between two of them, showing which beat's pose is held.
-  function drawBeatStrip(container) {
-    container.replaceChildren();
-    const svg = el("svg", { viewBox: "0 0 400 34", preserveAspectRatio: "none", "aria-hidden": "true" }, container);
-    const beats = 8;
-    const x = (i) => 16 + (i * (400 - 32)) / (beats - 1);
-    el("line", { x1: 16, y1: 14, x2: 384, y2: 14, stroke: "currentColor", "stroke-opacity": 0.25, "stroke-width": 2 }, svg);
-    const held = 3;
-    for (let i = 0; i < beats; i++) {
-      el("circle", { cx: x(i), cy: 14, r: i === held ? 6 : 4, fill: i === held ? MASK_COLOR : "currentColor",
-                     "fill-opacity": i === held ? 1 : 0.35 }, svg);
-    }
-    const playhead = x(held) + (x(held + 1) - x(held)) * 0.55;
-    el("line", { x1: playhead, y1: 4, x2: playhead, y2: 24, stroke: "#7a5cff", "stroke-width": 2.5, "stroke-linecap": "round" }, svg);
-    const text = el("text", { x: 200, y: 32, "text-anchor": "middle", "font-size": 9.5, fill: "currentColor",
-                              "fill-opacity": 0.7, "font-family": "Inter, system-ui, sans-serif" }, svg);
-    text.textContent = "Between beats, the split pane keeps the last beat's pose (pink dot)";
-  }
-
   // A few example cutout files: the dancer on a see-through background, one per beat.
   function drawCutoutStrip(container) {
     container.replaceChildren();
@@ -144,37 +125,55 @@
     container.append(more);
   }
 
+  // A dashed "camera" box around the dancer, with corner brackets and a small label.
+  function cameraFrame(parent, frame, fontSize) {
+    const xs = frame.outline.map((p) => p[0] * W), ys = frame.outline.map((p) => p[1] * H);
+    const pad = 18;
+    const x = Math.max(6, Math.min(...xs) - pad), y = Math.max(6, Math.min(...ys) - pad);
+    const w = Math.min(W - 6, Math.max(...xs) + pad) - x, h = Math.min(H - 6, Math.max(...ys) + pad) - y;
+    const g = el("g", { fill: "none", stroke: "#fff", "stroke-linecap": "round" }, parent);
+    el("rect", { x, y, width: w, height: h, rx: 10, "stroke-width": 2, "stroke-dasharray": "8 7", opacity: 0.85 }, g);
+    const c = 22;
+    for (const [cx, cy, dx, dy] of [[x, y, 1, 1], [x + w, y, -1, 1], [x, y + h, 1, -1], [x + w, y + h, -1, -1]])
+      el("path", { d: `M${cx},${cy + dy * c} L${cx},${cy} L${cx + dx * c},${cy}`, "stroke-width": 4 }, g);
+    const t = el("text", { x: x + w / 2, y: y - 8, "text-anchor": "middle", "font-size": fontSize * 0.8, "font-weight": 600,
+                           fill: "#fff", stroke: "rgba(0,0,0,.55)", "stroke-width": 3, "paint-order": "stroke",
+                           "font-family": "Inter, system-ui, sans-serif" }, g);
+    t.textContent = "camera follows";
+    if (y - 8 < fontSize) t.setAttribute("y", y + h + fontSize);
+  }
+
   window.renderPreview = function renderPreview(options) {
     const svg = document.getElementById("preview-svg");
     if (!svg || !D) return;
     svg.replaceChildren();
+    // The processed dancer always shows; the split view puts the original video beside it.
     const width = options.split ? 2 * W + GAP : W;
     svg.setAttribute("viewBox", `0 0 ${width} ${H}`);
     definitions(svg);
     const fontSize = options.split ? 22 : 17;
 
-    // Left: the video, with the tint and skeleton over it.
-    const left = el("g", { "clip-path": "url(#pane-round)" }, svg);
-    el("image", { href: D.current.image, width: W, height: H, preserveAspectRatio: "none" }, left);
-    if (options.mask) el("path", { d: outlinePath(D.current), fill: MASK_COLOR, "fill-opacity": 0.45 }, left);
-    if (options.skeleton) drawSkeleton(left, D.current);
-    label(left, "Video", fontSize);
-
-    // Right: the dancer alone, from this frame or (holding) from the last beat.
+    // Left (split view only): the video, with the tint and skeleton over it.
     if (options.split) {
-      const pane = el("g", { transform: `translate(${W + GAP}, 0)` }, svg);
-      const inner = el("g", { "clip-path": "url(#pane-round)" }, pane);
-      el("rect", { width: W, height: H, fill: "#000" }, inner);
-      const key = options.hold ? "keyframe" : "current";
-      if (options.cutout) drawCutout(inner, D[key], `clip-${key}`);
-      else drawColoredMask(inner, D[key], `clip-${key}`);
-      const what = options.cutout ? "Real dancer" : "Mask";
-      label(inner, options.hold ? `${what} · held` : what, fontSize);
+      const left = el("g", { "clip-path": "url(#pane-round)" }, svg);
+      el("image", { href: D.current.image, width: W, height: H, preserveAspectRatio: "none" }, left);
+      if (options.mask) el("path", { d: outlinePath(D.current), fill: MASK_COLOR, "fill-opacity": 0.45 }, left);
+      if (options.skeleton) drawSkeleton(left, D.current);
+      label(left, "Video", fontSize);
     }
 
-    const beatStrip = document.getElementById("beat-strip");
-    beatStrip.hidden = !(options.split && options.hold);
-    if (!beatStrip.hidden) drawBeatStrip(beatStrip);
+    // The dancer alone, from this frame or (holding) from the last beat.
+    const pane = el("g", { transform: `translate(${options.split ? W + GAP : 0}, 0)` }, svg);
+    const inner = el("g", { "clip-path": "url(#pane-round)" }, pane);
+    el("rect", { width: W, height: H, fill: "#000" }, inner);
+    const key = options.hold ? "keyframe" : "current";
+    if (options.cutout) drawCutout(inner, D[key], `clip-${key}`);
+    else drawColoredMask(inner, D[key], `clip-${key}`);
+    const what = options.cutout ? "Cutout" : "Mask";
+    label(inner, options.hold ? `${what} · held` : what, fontSize);
+
+    // Following the dancer: a camera frame around them, which moves and zooms to keep them centered.
+    if (options.track) cameraFrame(options.split ? el("g", {}, svg) : inner, D.current, fontSize);
 
     const cutoutStrip = document.getElementById("cutout-strip");
     cutoutStrip.hidden = !options.cutouts;

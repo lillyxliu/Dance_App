@@ -178,6 +178,7 @@ add_executable(HeadlessExporterTests
     src/headless/HeadlessExporter.cpp
     src/headless/HeadlessRender.cpp
     src/Cutout.cpp
+    src/DancerCamera.cpp
     src/CutoutExporter.cpp
     src/AudioMux.cpp
     src/Mp4Writer.cpp

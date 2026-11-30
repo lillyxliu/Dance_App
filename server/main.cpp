@@ -10,6 +10,7 @@
 #include "JobService.hpp"
 
 #include <httplib.h>
+#include <opencv2/videoio.hpp>
 #include <nlohmann/json.hpp>
 
 #include <cctype>
@@ -165,8 +166,12 @@ int main()
             options.view.split = view.value("split", false);
             options.view.holdMask = view.value("holdMask", false);
             options.view.cutout = view.value("cutout", false);
+            options.view.original = view.value("original", true);
             options.filename = safeFilename(body.value("filename", std::string{}));
             options.cutouts = body.value("cutouts", false);
+            options.track = body.value("track", false);
+            // Following the dancer means tracking them through every frame and keeping the camera on them.
+            options.view.reframe = view.value("reframe", false) || options.track;
         }
         catch (const json::exception&)
         {
@@ -215,12 +220,24 @@ int main()
         if (job->status == "awaiting-upload")
             return reply(res, 409, {{"error", "Upload the video first"}});
 
+        // The video's length and frame rate, for the page's processing-time estimate.
+        json video = json::object();
+        {
+            cv::VideoCapture capture(jobs.uploadPath(id).string(), cv::CAP_FFMPEG);
+            const double fps = capture.get(cv::CAP_PROP_FPS);
+            const double frames = capture.get(cv::CAP_PROP_FRAME_COUNT);
+            if (fps > 0.0 && frames > 0.0)
+                video = {{"fps", fps}, {"frames", static_cast<int>(frames)}, {"duration", frames / fps},
+                         {"width", static_cast<int>(capture.get(cv::CAP_PROP_FRAME_WIDTH))},
+                         {"height", static_cast<int>(capture.get(cv::CAP_PROP_FRAME_HEIGHT))}};
+        }
+
         std::string message;
         const auto estimate = jobs.analyze(id, message);
         if (!estimate)
-            return reply(res, 200, {{"bpm", nullptr}, {"message", message}});
+            return reply(res, 200, {{"bpm", nullptr}, {"message", message}, {"video", video}});
         reply(res, 200, {{"bpm", estimate->bpm}, {"firstBeat", estimate->firstBeat},
-                         {"confidence", estimate->confidence}});
+                         {"confidence", estimate->confidence}, {"video", video}});
     });
 
     // One keyframe's dancer cutout (a transparent PNG). Like the video's link, the link is the authorization.

@@ -47,6 +47,7 @@ add_executable(DanceServer
     ../src/BpmDetector.cpp
     ../src/Cutout.cpp
     ../src/CutoutExporter.cpp
+    ../src/DancerCamera.cpp
 )
 target_include_directories(DanceServer PRIVATE ../src)
 target_link_libraries(DanceServer PRIVATE

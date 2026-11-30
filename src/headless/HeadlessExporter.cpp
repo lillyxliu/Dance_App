@@ -2,6 +2,7 @@
 
 #include "AudioMux.hpp"
 #include "Cutout.hpp"
+#include "DancerCamera.hpp"
 #include "HeadlessRender.hpp"
 #include "Mp4Writer.hpp"
 
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <system_error>
 #include <thread>
@@ -31,36 +33,63 @@ void removeFile(const std::string& path)
     std::filesystem::remove(toPath(path), ignored);
 }
 
+// Where a frame is drawn inside a pane: normally the pane itself; when reframing, the camera's shot
+// (zoomed and centered on the tracked dancer, so it can be larger than the pane and start above or left
+// of it). The pane is a frame-sized sub-image of the canvas.
+using PlaceFrame = std::function<cv::Rect(int frame)>;
+
+// Draws `frame` into `pane` at `video` (pane coordinates), black where it doesn't reach.
+void drawFrame(cv::Mat& pane, const cv::Mat& frame, cv::Rect video)
+{
+    if (video == cv::Rect(0, 0, pane.cols, pane.rows))
+    {
+        frame.copyTo(pane);
+        return;
+    }
+    const double scale = static_cast<double>(video.width) / frame.cols;
+    const cv::Matx23d m(scale, 0, video.x, 0, scale, video.y);
+    cv::warpAffine(frame, pane, cv::Mat(m), pane.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar::all(0));
+}
+
 // Draws the overlays onto a copy of `frame`, laid out as the export's canvas. `splitCutout` is what the
-// split pane shows when options.cutout is on (null: nothing to show on this frame).
+// processed pane shows when options.cutout is on (null: nothing to show on this frame).
 cv::Mat renderFrame(const cv::Mat& frame, int index, const ExportOptions& options, const BeatTimeline& beats,
-                    const PoseCache& poses, cv::Size canvasSize, double fps, int total, const Cutout* splitCutout)
+                    const PoseCache& poses, cv::Size canvasSize, double fps, int total, const Cutout* splitCutout,
+                    const PlaceFrame& place)
 {
     const cv::Size frameSize = frame.size();
     cv::Mat canvas(canvasSize, CV_8UC3, cv::Scalar::all(0));
-    frame.copyTo(canvas(cv::Rect(0, 0, frameSize.width, frameSize.height)));
 
-    const cv::Rect left(0, 0, frameSize.width, frameSize.height);
-    if (const Pose* pose = poses.find(index))
+    // The original video, with the tint and skeleton over it (left pane), unless only the processed
+    // dancer is wanted.
+    if (options.original)
     {
-        if (options.mask)
-            drawMask(canvas, *pose, left, kMaskTintOpacity);
-        if (options.skeleton)
-            drawSkeleton(canvas, *pose, {0, 0}, frameSize);
+        cv::Mat pane = canvas(cv::Rect(0, 0, frameSize.width, frameSize.height));
+        const cv::Rect video = place(index);
+        drawFrame(pane, frame, video);
+        if (const Pose* pose = poses.find(index))
+        {
+            if (options.mask)
+                drawMask(pane, *pose, video, kMaskTintOpacity);
+            if (options.skeleton)
+                drawSkeleton(pane, *pose, video.tl(), video.size());
+        }
     }
-    if (options.split)
+    // The processed dancer: beside the video in the split view, or alone. A held pose is placed where the
+    // camera was on its own frame, so it stays centered.
+    if (options.split || !options.original)
     {
-        const cv::Rect right(frameSize.width + options.paneGap, 0, frameSize.width, frameSize.height);
+        const int x = options.original ? frameSize.width + options.paneGap : 0;
+        cv::Mat pane = canvas(cv::Rect(x, 0, frameSize.width, frameSize.height));
+        const int maskFrame = options.holdMask ? heldKeyframeFrame(beats, index, fps, total) : index;
         if (options.cutout)
         {
             if (splitCutout)
-                drawCutout(canvas, *splitCutout, right);
+                drawCutout(pane, *splitCutout, place(maskFrame));
         }
-        else
+        else if (const Pose* pose = poses.find(maskFrame))
         {
-            const int maskFrame = options.holdMask ? heldKeyframeFrame(beats, index, fps, total) : index;
-            if (const Pose* pose = poses.find(maskFrame))
-                drawMask(canvas, *pose, right, 1.f);
+            drawMask(pane, *pose, place(maskFrame), 1.f);
         }
     }
     return canvas;
@@ -86,8 +115,10 @@ ExportResult exportVideo(const std::string& videoPath, const std::string& outPat
     const int total = std::max(1, static_cast<int>(capture.get(cv::CAP_PROP_FRAME_COUNT)));
 
     const cv::Size frameSize = frame.size();
-    const cv::Size canvasSize = options.split ? cv::Size(frameSize.width * 2 + options.paneGap, frameSize.height)
-                                              : frameSize;
+    const bool processedPane = options.split || !options.original;
+    const cv::Size canvasSize = options.split && options.original
+                                    ? cv::Size(frameSize.width * 2 + options.paneGap, frameSize.height)
+                                    : frameSize;
 
     // The video is rendered beside the final file, which only takes its place once the audio is in.
     const std::string renderedPath = outPath + ".video-only.mp4";
@@ -97,6 +128,33 @@ ExportResult exportVideo(const std::string& videoPath, const std::string& outPat
         result.error = "Could not create the export file. Is it open in another program?";
         return result;
     }
+
+    // Reframing: a camera that keeps the tracked dancer centered and zoomed in (as the desktop app's
+    // Reframe does). Frames it can't place (no tracked dancer near them) are shown whole.
+    DancerCamera camera;
+    const float bodyRadius = options.reframe ? camera.bodyRadius(poses, frameSize) : 0.f;
+    const cv::Rect whole(0, 0, frameSize.width, frameSize.height);
+    const PlaceFrame place = [&](int frame) -> cv::Rect {
+        if (!options.reframe || bodyRadius <= 0.f || frame < 0)
+            return whole;
+        const auto center = camera.center(poses, frame, fps);
+        if (!center)
+            return whole;
+        auto shot = DancerCamera::shot(frameSize, cv::Rect2f(whole), *center, bodyRadius);
+        if (!shot)
+            return whole;
+        // Unlike the desktop view, an export never zooms out (a dancer who already fills the frame is
+        // shown as filmed) and never pans past the frame's edges into black: the camera stays on the video.
+        if (shot->width < frameSize.width)
+        {
+            const cv::Point2f middle(frameSize.width / 2.f, frameSize.height / 2.f);
+            *shot = cv::Rect2f(middle.x - center->x * frameSize.width, middle.y - center->y * frameSize.height,
+                               static_cast<float>(frameSize.width), static_cast<float>(frameSize.height));
+        }
+        shot->x = std::clamp(shot->x, frameSize.width - shot->width, 0.f);
+        shot->y = std::clamp(shot->y, frameSize.height - shot->height, 0.f);
+        return cv::Rect(cvRound(shot->x), cvRound(shot->y), cvRound(shot->width), cvRound(shot->height));
+    };
 
     // The split pane's cutout: made from the frame its pose is on. When holding, that's the last keyframe,
     // which the export passed earlier, so its cutout is kept until the next keyframe replaces it.
@@ -117,7 +175,7 @@ ExportResult exportVideo(const std::string& videoPath, const std::string& outPat
             cv::resize(frame, frame, frameSize);
 
         const Cutout* splitCutout = nullptr;
-        if (options.split && options.cutout)
+        if (processedPane && options.cutout)
         {
             const int maskFrame = options.holdMask ? heldKeyframeFrame(beats, index, fps, total) : index;
             if (maskFrame == index)
@@ -130,7 +188,7 @@ ExportResult exportVideo(const std::string& videoPath, const std::string& outPat
                 splitCutout = &*cutout;
         }
 
-        writer.write(renderFrame(frame, index, options, beats, poses, canvasSize, fps, total, splitCutout), 1);
+        writer.write(renderFrame(frame, index, options, beats, poses, canvasSize, fps, total, splitCutout, place), 1);
         result.frames = index + 1;
         if (progress)
             progress(result.frames, total);

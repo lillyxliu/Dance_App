@@ -20,6 +20,8 @@ struct ExportOptions
     bool split = false;     // the mask alone beside the video
     bool holdMask = false;  // split view: keep each keyframe's mask up until the next keyframe
     bool cutout = false;    // split view: show the dancer's own pixels cut out, not the colored mask
+    bool original = true;   // show the original video; false: only the processed dancer (mask or cutout)
+    bool reframe = false;   // keep the tracked dancer centered and zoomed in (needs tracked poses)
     int paneGap = 8;        // pixels of black between the panes in the split view
 };
 

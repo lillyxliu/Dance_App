@@ -154,21 +154,28 @@ void JobService::run(const std::string& id)
     beats.setBpm(options.bpm);
     beats.setStartTime(options.startTime);
 
-    // Find poses on the keyframes, as the desktop app does by default. Only those frames get a pose,
-    // so the skeleton and mask show on keyframes.
+    // Find poses on the keyframes, as the desktop app does by default; only those frames get a pose.
+    // Following the dancer instead tracks one person through every frame from the first keyframe to the
+    // last (the most confident person at the start, as the desktop app does before a dancer is picked),
+    // keeping masks only on the keyframes.
     PoseCache poses;
     const std::vector<int> frames = keyframeFrames(beats, fps, frameCount);
     if (!frames.empty())
     {
-        extractor_.start(input, frames);
-        const int total = static_cast<int>(frames.size());
+        const FrameSpan span = keyframeSpan(beats, fps, frameCount);
+        if (options.track)
+            extractor_.startTracking(input, span, {}, frames);
+        else
+            extractor_.start(input, frames);
+        const int total = options.track ? span.size() : static_cast<int>(frames.size());
+        const char* status = options.track ? "following-dancer" : "finding-poses";
         while (extractor_.isRunning())
         {
             extractor_.drainResults(poses);
             {
                 std::lock_guard lock(mutex_);
                 Job& job = jobs_.at(id);
-                job.status = "finding-poses";
+                job.status = status;
                 job.done = extractor_.done();
                 job.total = total;
             }

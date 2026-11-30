@@ -1,4 +1,4 @@
-// Dance App web UI.
+// ChoreoExport web UI.
 //
 // Two modes:
 //   USE_FAKE_API = true  -> runs entirely in the browser with a fake server. Use it to build the page
@@ -32,11 +32,15 @@ const els = {
   skeleton: $("opt-skeleton"),
   mask: $("opt-mask"),
   split: $("opt-split"),
-  splitOptions: $("split-options"),
   hold: $("opt-hold"),
   paneMask: $("pane-mask"),
   cutout: $("pane-cutout"),
   cutouts: $("opt-cutouts"),
+  track: $("opt-track"),
+  extrasNote: $("extras-note"),
+  density: $("density"),
+  estimate: $("estimate"),
+  eta: $("eta"),
   filename: $("filename"),
   start: $("start"),
   error: $("error"),
@@ -45,7 +49,6 @@ const els = {
   settingsForm: $("settings-form"),
   settingsNote: $("settings-note"),
   apiKey: $("api-key"),
-  keyDot: $("key-dot"),
   progressCard: $("progress-card"),
   stageList: $("stage-list"),
   progress: $("progress"),
@@ -95,7 +98,8 @@ const fakeApi = {
   },
   async analyze() {
     await sleep(300);
-    return { bpm: null, message: "BPM detection needs the server (test mode)" };
+    return { bpm: null, message: "BPM detection needs the server (test mode)",
+             video: { fps: 30, frames: 600, duration: 20, width: 360, height: 640 } };
   },
   async startJob(jobId) {
     const job = this.jobs.get(jobId);
@@ -220,9 +224,6 @@ function outputName(raw) {
 
 // ---- Settings (the API key) ----
 function updateKeyIndicator() {
-  const ok = hasKey();
-  els.keyDot.classList.toggle("ok", ok);
-  els.keyDot.title = ok ? "API key saved" : "No API key yet";
   els.apiKey.placeholder = currentKey ? "Saved in this browser (type to replace)" : "Paste your key";
 }
 
@@ -257,26 +258,52 @@ function currentOptions() {
     hold: els.hold.checked,
     cutout: els.cutout.checked,
     cutouts: els.cutouts.checked,
+    track: els.track.checked,
   };
 }
 
+// The skeleton and tint are drawn on the original video, which only shows in the split view.
 function syncOptions() {
   const split = els.split.checked;
-  els.splitOptions.classList.toggle("off", !split);
-  for (const input of [els.hold, els.paneMask, els.cutout]) input.disabled = !split;
+  els.skeleton.disabled = !split;
+  els.mask.disabled = !split;
+  els.extrasNote.hidden = split;
   if (window.renderPreview) window.renderPreview(currentOptions());
+  updateEstimate();
 }
-for (const input of [els.skeleton, els.mask, els.split, els.hold, els.paneMask, els.cutout, els.cutouts])
+for (const input of [els.skeleton, els.mask, els.split, els.hold, els.paneMask, els.cutout, els.cutouts, els.track])
   input.addEventListener("change", syncOptions);
 
 // ---- Beat ----
+// Poses per beat: More doubles the BPM (a pose on every half beat), Fewer halves it. Counted against
+// the song's own BPM: the detected one, or the last one typed in.
+let baseBpm = Number(els.bpm.value) || 120;
+
+function updateDensity() {
+  const bpm = Number(els.bpm.value);
+  const ratio = Number.isFinite(bpm) && baseBpm > 0 ? bpm / baseBpm : 1;
+  const nice = (n) => (Math.abs(n - Math.round(n)) < 0.01 ? String(Math.round(n)) : n.toFixed(2));
+  if (Math.abs(ratio - 1) < 0.01) els.density.textContent = "1 pose per beat";
+  else if (ratio > 1) els.density.textContent = `${nice(ratio)} poses per beat`;
+  else els.density.textContent = `1 pose every ${nice(1 / ratio)} beats`;
+}
+
 function scaleBpm(factor) {
   const bpm = Number(els.bpm.value);
   if (!Number.isFinite(bpm)) return;
   els.bpm.value = Math.min(400, Math.max(20, bpm * factor)).toFixed(2);
+  updateDensity();
+  updateEstimate();
 }
 els.bpmHalf.addEventListener("click", () => scaleBpm(0.5));
 els.bpmDouble.addEventListener("click", () => scaleBpm(2));
+// A BPM typed in by hand becomes the song's BPM.
+els.bpm.addEventListener("input", () => {
+  const bpm = Number(els.bpm.value);
+  if (Number.isFinite(bpm) && bpm > 0) baseBpm = bpm;
+  updateDensity();
+  updateEstimate();
+});
 
 // ---- Upload and BPM detection ----
 // Uploads `file`, then (when `detect` is set) asks for its BPM and fills in the recommendation.
@@ -290,13 +317,16 @@ async function uploadVideo(file, detect) {
 
   setChip("Detecting the BPM…", "working");
   const result = await api.analyze(jobId);
+  videoInfo = result.video && result.video.frames ? result.video : null;
+  updateEstimate();
   if (result.bpm) {
     els.bpm.value = result.bpm.toFixed(2);
+    baseBpm = Number(els.bpm.value);
+    updateDensity();
     els.startTime.value = result.firstBeat.toFixed(3);
     const unsure = result.confidence < 0.2 ? " The beat isn't clear, so check it by ear." : "";
     setBpmHint(
-      `<strong>Detected ${result.bpm.toFixed(1)} BPM</strong>, first beat at ${result.firstBeat.toFixed(2)} s. ` +
-        `.${unsure}`
+      `<strong>Detected ${result.bpm.toFixed(1)} BPM</strong>, first beat at ${result.firstBeat.toFixed(2)} s.${unsure}`
     );
     setChip(`Uploaded · ${result.bpm.toFixed(0)} BPM`, "ok");
   } else {
@@ -319,6 +349,8 @@ async function onVideoPicked() {
   setBpmHint("");
   setChip("");
   uploaded = null;
+  videoInfo = null;
+  updateEstimate();
   els.resultCard.hidden = true;
   const file = els.video.files && els.video.files[0];
   showPickedFile(file);
@@ -338,6 +370,7 @@ async function onVideoPicked() {
     else showError(err.message || "Something went wrong.");
   } finally {
     setBusy(false);
+    updateEstimate();
   }
 }
 els.video.addEventListener("change", onVideoPicked);
@@ -363,9 +396,17 @@ els.dropzone.addEventListener("drop", (e) => {
 const STAGES = [
   { status: "preparing", name: "Getting the video ready", share: 0.02, say: () => "Getting the video ready…" },
   {
+    status: "following-dancer",
+    name: "Following the dancer",
+    share: 0.33,
+    trackOnly: true,
+    say: (d, t) => (t ? `Following the dancer (${d} / ${t} frames)…` : "Following the dancer…"),
+  },
+  {
     status: "finding-poses",
     name: "Finding the dancer's poses",
     share: 0.33,
+    beatsOnly: true,
     say: (d, t) => (t ? `Finding the dancer's poses (${d} / ${t} beats)…` : "Finding the dancer's poses…"),
   },
   {
@@ -384,11 +425,13 @@ const STAGES = [
   },
 ];
 
-const stagesFor = (withCutouts) => STAGES.filter((s) => !s.cutoutsOnly || withCutouts);
+// `flags`: { cutouts, track } as sent to the server.
+const stagesFor = (flags) =>
+  STAGES.filter((s) => (!s.cutoutsOnly || flags.cutouts) && (!s.trackOnly || flags.track) && (!s.beatsOnly || !flags.track));
 
 // Where a job status sits: its stage index (-1 while queued), its label, and the bar position (0..1).
-function describeStage(job, withCutouts) {
-  const stages = stagesFor(withCutouts);
+function describeStage(job, flags) {
+  const stages = stagesFor(flags);
   const index = stages.findIndex((s) => s.status === job.status);
   if (index < 0) return { index: -1, label: job.status === "queued" ? "Waiting in the queue…" : "Working…", fraction: 0 };
   const totalShare = stages.reduce((sum, s) => sum + s.share, 0);
@@ -402,9 +445,9 @@ function describeStage(job, withCutouts) {
   };
 }
 
-function renderStages(withCutouts, activeIndex, allDone = false) {
+function renderStages(flags, activeIndex, allDone = false) {
   els.stageList.replaceChildren(
-    ...stagesFor(withCutouts).map((stage, i) => {
+    ...stagesFor(flags).map((stage, i) => {
       const li = document.createElement("li");
       li.textContent = stage.name;
       if (allDone || i < activeIndex) li.className = "done";
@@ -415,6 +458,106 @@ function renderStages(withCutouts, activeIndex, allDone = false) {
 }
 
 // ---- Export ----
+// What's sent to the server to start the export.
+function requestOptions() {
+  const opts = currentOptions();
+  return {
+    bpm: Number(els.bpm.value),
+    startTime: Number(els.startTime.value),
+    // The processed dancer always shows; the split view adds the original video beside it.
+    view: { skeleton: opts.skeleton, mask: opts.mask, split: true, original: opts.split, holdMask: opts.hold, cutout: opts.cutout },
+    filename: outputName(els.filename.value),
+    cutouts: opts.cutouts,
+    track: opts.track,
+  };
+}
+
+// ---- Processing-time estimate ----
+// Seconds per unit of work for each stage, measured on the development machine (an x64 build running
+// emulated on ARM, so most servers will be faster). During an export the estimate corrects itself from
+// the speed it actually sees, so these only need to be roughly right.
+const COST = {
+  preparing: () => 0.15,
+  findPosesPerBeat: () => 0.08,
+  followPerFrame: (px) => 0.006 + 0.045e-6 * px, // pose tracking: grows with the frame size
+  renderPerFrame: (px, view) =>
+    0.0025 +
+    (view.cutout ? 0.002e-6 : 0.021e-6) * px + // the processed pane: the colored mask is the costly one
+    (view.original && view.mask ? 0.021e-6 * px : 0), // the tint over the video
+  finishingPerSecond: () => 0.015, // adding the audio
+  cutoutPerBeat: () => 0.012,
+};
+
+let videoInfo = null; // { fps, frames, duration, width, height }, from the BPM check
+
+// Seconds each stage should take for these options: [{ status, seconds }], in order.
+function planStages(options) {
+  if (!videoInfo) return [];
+  const { fps, frames, duration, width, height } = videoInfo;
+  const px = width * height;
+  const beatSeconds = 60 / options.bpm;
+  const first = Math.max(0, options.startTime);
+  const beats = first < duration ? Math.floor((duration - first) / beatSeconds) + 1 : 0;
+  const spanFrames = beats > 0 ? Math.round((beats - 1) * beatSeconds * fps) + 1 : 0;
+  const plan = [{ status: "preparing", seconds: COST.preparing() }];
+  if (options.track) plan.push({ status: "following-dancer", seconds: spanFrames * COST.followPerFrame(px) });
+  else plan.push({ status: "finding-poses", seconds: beats * COST.findPosesPerBeat() });
+  plan.push({ status: "rendering", seconds: frames * COST.renderPerFrame(px, options.view) });
+  plan.push({ status: "finishing", seconds: duration * COST.finishingPerSecond() });
+  if (options.cutouts) plan.push({ status: "saving-cutouts", seconds: beats * COST.cutoutPerBeat() });
+  return plan;
+}
+
+function formatDuration(seconds) {
+  const s = Math.max(1, Math.round(seconds));
+  if (s < 20) return `${s} s`;
+  if (s < 60) return `${Math.round(s / 5) * 5} s`;
+  const minutes = Math.floor(s / 60);
+  const rest = Math.round((s % 60) / 10) * 10;
+  if (rest === 0) return `${minutes} min`;
+  if (rest === 60) return `${minutes + 1} min`;
+  return `${minutes} min ${rest} s`;
+}
+
+// Before exporting: the whole job's estimate, under the Export button.
+function updateEstimate() {
+  const options = requestOptions();
+  const valid = Number.isFinite(options.bpm) && options.bpm > 0 && Number.isFinite(options.startTime);
+  const plan = valid ? planStages(options) : [];
+  els.estimate.hidden = plan.length === 0 || busy;
+  if (els.estimate.hidden) return;
+  const total = plan.reduce((sum, stage) => sum + stage.seconds, 0);
+  els.estimate.innerHTML = `Estimated processing time: <strong>about ${formatDuration(total)}</strong>`;
+}
+
+// During an export: time left, from the speed of the stage running now and how the stages so far
+// compared with the plan (that ratio scales the stages still to come).
+function makeEtaTracker(plan) {
+  let current = null, currentStart = 0, actualSoFar = 0, plannedSoFar = 0, shown = null;
+  return function update(job) {
+    const now = performance.now() / 1000;
+    if (job.status !== current) {
+      const finished = plan.find((s) => s.status === current);
+      if (finished) {
+        actualSoFar += now - currentStart;
+        plannedSoFar += finished.seconds;
+      }
+      current = job.status;
+      currentStart = now;
+    }
+    const index = plan.findIndex((s) => s.status === current);
+    if (index < 0) return null;
+    const speed = plannedSoFar > 0.5 ? Math.min(4, Math.max(0.25, actualSoFar / plannedSoFar)) : 1;
+    const elapsed = now - currentStart;
+    let left = Math.max(0, plan[index].seconds * speed - elapsed);
+    if (job.total > 0 && job.done > 0 && elapsed > 0.5) left = ((job.total - job.done) * elapsed) / job.done;
+    for (const later of plan.slice(index + 1)) left += later.seconds * speed;
+    // Ease toward the new figure so it doesn't jump around from one poll to the next.
+    shown = shown === null ? left : 0.5 * shown + 0.5 * left;
+    return shown;
+  };
+}
+
 function validate() {
   if (!els.video.files || els.video.files.length === 0) return "Choose a video first.";
   const bpm = Number(els.bpm.value);
@@ -433,19 +576,16 @@ async function runExport(event) {
   if (!hasKey()) return openSettings("Add your API key to export.");
 
   const file = els.video.files[0];
-  const opts = currentOptions();
-  const options = {
-    bpm: Number(els.bpm.value),
-    startTime: Number(els.startTime.value),
-    view: { skeleton: opts.skeleton, mask: opts.mask, split: opts.split, holdMask: opts.hold, cutout: opts.cutout },
-    filename: outputName(els.filename.value),
-    cutouts: opts.cutouts,
-  };
+  const options = requestOptions();
+  const stagePlan = planStages(options);
 
   setBusy(true);
+  els.estimate.hidden = true;
+  const trackEta = makeEtaTracker(stagePlan);
+  els.eta.hidden = true;
   els.resultCard.hidden = true;
   els.progressCard.hidden = false;
-  renderStages(options.cutouts, -1);
+  renderStages(options, -1);
   els.progress.value = 0;
   els.statusText.textContent = "Starting…";
   els.progressCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -462,18 +602,22 @@ async function runExport(event) {
     for (;;) {
       const job = await api.getJob(uploaded.jobId);
       if (job.status === "done") {
-        renderStages(options.cutouts, -1, true);
+        renderStages(options, -1, true);
         els.progress.value = 100;
         els.statusText.textContent = "Done";
+        els.eta.hidden = true;
         showResult(job, options.filename);
         return;
       }
       if (job.status === "failed") throw new Error(job.error || "The export failed.");
-      const { index, label, fraction } = describeStage(job, options.cutouts);
+      const { index, label, fraction } = describeStage(job, options);
       shown = Math.max(shown, fraction);
-      renderStages(options.cutouts, index);
+      renderStages(options, index);
       els.progress.value = Math.round(shown * 100);
       els.statusText.textContent = label;
+      const left = trackEta(job);
+      els.eta.hidden = left === null;
+      if (left !== null) els.eta.textContent = left < 1.5 ? "Almost done" : `About ${formatDuration(left)} left`;
       await sleep(POLL_MS);
     }
   } catch (err) {

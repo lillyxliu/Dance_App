@@ -24,12 +24,13 @@ struct JobOptions
     headless::ExportOptions view;
     std::string filename = "dance-export.mp4"; // the name the user downloads it as
     bool cutouts = false; // also save the dancer cut out of each keyframe, as transparent PNGs
+    bool track = false;   // follow one dancer through every frame instead of finding poses on beats only
 };
 
 struct Job
 {
     std::string id;
-    // awaiting-upload -> uploaded -> queued -> preparing -> finding-poses -> rendering -> finishing
+    // awaiting-upload -> uploaded -> queued -> preparing -> finding-poses (or following-dancer) -> rendering -> finishing
     // -> saving-cutouts (only when asked for) -> done; or failed at any point
     std::string status = "awaiting-upload";
     JobOptions options;

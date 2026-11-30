@@ -3,17 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Dance App</title>
+  <title>ChoreoExport</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <div>
-        <div class="brand-name">Dance App</div>
+        <div class="brand-name">ChoreoExport</div>
       </div>
     </div>
     <button id="settings-button" class="icon-button" type="button" aria-haspopup="dialog" aria-label="Settings">
@@ -22,12 +22,16 @@
         <path d="M19.4 13a7.6 7.6 0 0 0 0-2l2-1.5-2-3.4-2.3.9a7.5 7.5 0 0 0-1.7-1L15 3.5h-4l-.4 2.5a7.5 7.5 0 0 0-1.7 1l-2.3-.9-2 3.4 2 1.5a7.6 7.6 0 0 0 0 2l-2 1.5 2 3.4 2.3-.9a7.5 7.5 0 0 0 1.7 1l.4 2.5h4l.4-2.5a7.5 7.5 0 0 0 1.7-1l2.3.9 2-3.4Z" />
       </svg>
       <span class="button-label">Settings</span>
-      <span id="key-dot" class="key-dot" title="No API key yet"></span>
     </button>
   </header>
 
   <main class="layout">
     <form id="job-form" class="steps" novalidate>
+      <!-- What the app is for -->
+      <section class="card intro-card">
+        <p>Choreo Export is a tool for dancers to upload footage of dance choreography, and transform it into a resource to help learn the poses of a dance.</p>
+      </section>
+
       <!-- 1. Video -->
       <section class="card">
         <h2 class="card-title"><span class="step-no">1</span> Video</h2>
@@ -48,15 +52,19 @@
         <div class="field-row">
           <div class="field">
             <label for="bpm">BPM</label>
-            <div class="input-group">
-              <input id="bpm" type="number" min="20" max="400" step="0.01" value="120" inputmode="decimal">
-              <button id="bpm-half" class="mini" type="button" title="Half the tempo">&divide;2</button>
-              <button id="bpm-double" class="mini" type="button" title="Double the tempo">&times;2</button>
-            </div>
+            <input id="bpm" type="number" min="20" max="400" step="0.01" value="120" inputmode="decimal">
           </div>
           <div class="field">
             <label for="start-time">First beat (s)</label>
             <input id="start-time" type="number" min="0" step="0.001" value="0" inputmode="decimal">
+          </div>
+        </div>
+        <div class="field poses-per-beat">
+          <span class="sub-label" id="density-label">Poses per beat</span>
+          <div class="stepper" role="group" aria-labelledby="density-label">
+            <button id="bpm-half" class="mini" type="button" title="Halve the BPM: a pose every other beat">Fewer</button>
+            <output id="density" class="stepper-value" aria-live="polite">1 pose per beat</output>
+            <button id="bpm-double" class="mini" type="button" title="Double the BPM: a pose on every half beat">More</button>
           </div>
         </div>
         <p id="bpm-hint" class="callout" role="status" hidden></p>
@@ -66,42 +74,49 @@
       <section class="card">
         <h2 class="card-title"><span class="step-no">3</span> Overlays &amp; extras</h2>
         <div class="toggles">
-          <label class="toggle">
-            <input id="opt-skeleton" type="checkbox" checked>
-            <span class="switch"></span>
-            <span class="toggle-text"><strong>Skeleton</strong></span>
-          </label>
-          <label class="toggle">
-            <input id="opt-mask" type="checkbox">
-            <span class="switch"></span>
-            <span class="toggle-text"><strong>Mask tint</strong></span>
-          </label>
-          <label class="toggle">
-            <input id="opt-split" type="checkbox">
-            <span class="switch"></span>
-            <span class="toggle-text"><strong>Split view</strong></span>
-          </label>
-
-          <div id="split-options" class="sub-options">
-            <span class="sub-label" id="pane-label">Split pane shows</span>
-            <div class="segmented" role="radiogroup" aria-labelledby="pane-label">
-              <label><input type="radio" name="pane-style" id="pane-mask" value="mask" checked><span>Colored mask</span></label>
-              <label><input type="radio" name="pane-style" id="pane-cutout" value="cutout"><span>Real dancer</span></label>
-            </div>
-            <label class="toggle compact">
-              <input id="opt-hold" type="checkbox">
-              <span class="switch"></span>
-              <span class="toggle-text"><strong>Hold each beat</strong></span>
-            </label>
+          <span class="sub-label" id="pane-label">Dancer shows as</span>
+          <div class="segmented" role="radiogroup" aria-labelledby="pane-label">
+            <label><input type="radio" name="pane-style" id="pane-mask" value="mask" checked><span>Colored mask</span></label>
+            <label><input type="radio" name="pane-style" id="pane-cutout" value="cutout"><span>Cutout</span></label>
           </div>
-
-          <div class="divider" role="separator"></div>
-
           <label class="toggle">
-            <input id="opt-cutouts" type="checkbox">
+            <input id="opt-hold" type="checkbox" checked>
             <span class="switch"></span>
-            <span class="toggle-text"><strong>Save dancer cutouts</strong></span>
+            <span class="toggle-text"><strong>Hold each beat</strong></span>
           </label>
+          <label class="toggle">
+            <input id="opt-split" type="checkbox" checked>
+            <span class="switch"></span>
+            <span class="toggle-text"><strong>Split view</strong><small>Show the original video beside it</small></span>
+          </label>
+          <label class="toggle">
+            <input id="opt-track" type="checkbox">
+            <span class="switch"></span>
+            <span class="toggle-text"><strong>Follow the dancer</strong><small>The camera tracks and zooms in on one dancer as they move. Slower.</small></span>
+          </label>
+
+          <details class="extras">
+            <summary>Extra options</summary>
+            <div class="extras-body">
+              <span class="sub-label">On the original video</span>
+              <label class="toggle">
+                <input id="opt-skeleton" type="checkbox">
+                <span class="switch"></span>
+                <span class="toggle-text"><strong>Skeleton</strong></span>
+              </label>
+              <label class="toggle">
+                <input id="opt-mask" type="checkbox">
+                <span class="switch"></span>
+                <span class="toggle-text"><strong>Mask tint</strong></span>
+              </label>
+              <p id="extras-note" class="help" hidden>Turn on Split view to show the original video.</p>
+              <label class="toggle">
+                <input id="opt-cutouts" type="checkbox">
+                <span class="switch"></span>
+                <span class="toggle-text"><strong>Save dancer cutouts</strong><small>A transparent PNG of the dancer at every beat</small></span>
+              </label>
+            </div>
+          </details>
         </div>
       </section>
 
@@ -116,21 +131,20 @@
           </div>
         </div>
         <button id="start" class="primary" type="submit">Export MP4</button>
+        <p id="estimate" class="estimate" hidden></p>
         <p id="error" class="error" role="alert" hidden></p>
       </section>
     </form>
 
     <aside class="side">
-      <!-- Preview: a vector sketch of the chosen overlays on the sample clip, not a render -->
+      <!-- Preview: a vector sketch of the chosen options on the sample clip, not a render -->
       <section class="card preview-card">
         <div class="card-head">
           <h2 class="card-title">Example</h2>
-          <span class="badge">Sketch</span>
         </div>
         <div class="preview-stage">
-          <svg id="preview-svg" role="img" aria-label="Preview of the chosen overlays"></svg>
+          <svg id="preview-svg" role="img" aria-label="Example of the chosen options"></svg>
         </div>
-        <div id="beat-strip" class="beat-strip" hidden></div>
         <div id="cutout-strip" class="cutout-strip" hidden></div>
       </section>
 
@@ -139,6 +153,7 @@
         <ol id="stage-list" class="stage-list"></ol>
         <progress id="progress" max="100" value="0"></progress>
         <p id="status-text" class="status-text" role="status"></p>
+        <p id="eta" class="eta" aria-live="polite" hidden></p>
       </section>
 
       <section id="result-card" class="card" hidden>
@@ -173,7 +188,7 @@
   </dialog>
 
   <script src="preview-data.js?v=2"></script>
-  <script src="preview.js?v=2"></script>
-  <script src="app.js?v=2"></script>
+  <script src="preview.js?v=4"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>
