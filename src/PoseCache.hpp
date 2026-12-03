@@ -28,6 +28,14 @@ public:
         poses_.clear();
         ++revision_;
     }
+    // Removes the poses of frames span.first..span.last.
+    void erase(FrameSpan span)
+    {
+        if (span.empty())
+            return;
+        poses_.erase(poses_.lower_bound(span.first), poses_.upper_bound(span.last));
+        ++revision_;
+    }
     // Calls fn(frame, pose) for every pose, in frame order.
     template <typename Fn>
     void forEach(Fn&& fn) const

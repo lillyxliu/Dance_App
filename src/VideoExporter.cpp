@@ -36,6 +36,10 @@ bool VideoExporter::start(const std::string& videoPath, const std::string& outPa
     total_ = 0;
     tintOverlay_.invalidate();
     splitOverlay_.invalidate();
+    cutoutOverlay_.invalidate();
+    cutout_.reset();
+    cutoutFrame_ = -1;
+    timeline_.reset();
 
     // Read the first frame now: it gives the output size.
     if (!capture_.open(videoPath, cv::CAP_FFMPEG) || !capture_.read(frameBgr_) || frameBgr_.empty())
@@ -102,6 +106,14 @@ void VideoExporter::update(const PoseCache& poses)
     }
     if (!rendering_)
         return;
+
+    // The pose lane's pictures: the real dancer when the split pane shows cutouts, else silhouettes.
+    if (view_.timeline && !timeline_)
+    {
+        const sf::Vector2u size = frameTexture_.getSize();
+        timeline_ = PoseTimeline::build(beats_, poses, fps_, total_, {static_cast<int>(size.x), static_cast<int>(size.y)},
+                                        view_.laneStride, view_.cutout, sourcePath_);
+    }
 
     const auto deadline = std::chrono::steady_clock::now() + kSliceBudget;
     bool more = true;
@@ -192,7 +204,23 @@ cv::Mat VideoExporter::render(int index, const PoseCache& poses)
     {
         const int maskFrame = view_.holdMask ? heldKeyframeFrame(beats_, index, fps_, total_) : index;
         const sf::FloatRect right({size.x + static_cast<float>(paneGap_), 0.f}, size);
-        drawMaskOnBlack(canvas_, splitOverlay_, poses.find(maskFrame), maskFrame, right);
+        if (view_.cutout)
+        {
+            // frameBgr_ is this frame (already scaled to the canvas's frame size above).
+            if (maskFrame == index)
+            {
+                const Pose* pose = poses.find(index);
+                cutout_ = pose ? makeCutout(frameBgr_, *pose) : std::nullopt;
+                cutoutFrame_ = index;
+            }
+            drawMaskOnBlack(canvas_, splitOverlay_, nullptr, maskFrame, right); // just the black pane
+            if (cutout_ && cutoutFrame_ == maskFrame)
+                cutoutOverlay_.draw(canvas_, *cutout_, cutoutFrame_, right);
+        }
+        else
+        {
+            drawMaskOnBlack(canvas_, splitOverlay_, poses.find(maskFrame), maskFrame, right);
+        }
     }
     canvas_.display();
 
@@ -201,5 +229,8 @@ cv::Mat VideoExporter::render(int index, const PoseCache& poses)
                              const_cast<std::uint8_t*>(image.getPixelsPtr()));
     cv::Mat bgr;
     cv::cvtColor(canvasRgba, bgr, cv::COLOR_RGBA2BGR);
+    // The pose lane, over the video (the left pane).
+    if (timeline_)
+        timeline_->draw(bgr, index / fps_, cv::Rect(0, 0, static_cast<int>(size.x), static_cast<int>(size.y)));
     return bgr;
 }

@@ -33,7 +33,7 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(imgui-sfml)
 
 # ---- OpenCV (video decoding; installed via MSYS2: mingw-w64-ucrt-x86_64-opencv) ----
-find_package(OpenCV REQUIRED COMPONENTS core imgproc videoio)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio)
 
 # ---- FFmpeg (copying the original's audio into exports; installed via MSYS2: mingw-w64-ucrt-x86_64-ffmpeg) ----
 find_package(PkgConfig REQUIRED)
@@ -59,6 +59,11 @@ add_executable(Dance_App
     src/VideoExporter.cpp
     src/AudioMux.cpp
     src/VideoAudio.cpp
+    src/AudioDecode.cpp
+    src/BpmDetector.cpp
+    src/Cutout.cpp
+    src/CutoutExporter.cpp
+    src/PoseTimeline.cpp
     src/DancerCamera.cpp
 )
 
@@ -80,6 +85,11 @@ target_link_libraries(Dance_App PRIVATE
 
 if(WIN32)
     target_link_libraries(Dance_App PRIVATE comdlg32)
+    # Release builds are the downloadable app (tools/package_desktop.ps1): a windowed app with no console
+    # behind it. Debug builds keep the console for log output. SFML::Main supplies the WinMain a windowed
+    # app starts from, which calls main() as usual.
+    set_target_properties(Dance_App PROPERTIES WIN32_EXECUTABLE $<CONFIG:Release>)
+    target_link_libraries(Dance_App PRIVATE SFML::Main)
 endif()
 
 # Ship the pose models next to the exe so its folder works on its own.
@@ -99,7 +109,9 @@ function(copy_runtime_dlls target)
     if(MINGW)
         get_filename_component(mingw_bin_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
         add_custom_command(TARGET ${target} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            # A target linking no imported DLLs has an empty list: skip the copy then (the scan below
+            # still finds what it needs).
+            COMMAND ${CMAKE_COMMAND} -E $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:${target}>>,copy_if_different,true>
                 $<TARGET_RUNTIME_DLLS:${target}> $<TARGET_FILE_DIR:${target}>
             COMMAND ${CMAKE_COMMAND}
                 -DEXE=$<TARGET_FILE:${target}>
@@ -152,6 +164,8 @@ add_test(NAME Mp4WriterTests COMMAND Mp4WriterTests)
 add_executable(VideoExporterTests
     tests/VideoExporterTests.cpp
     src/VideoExporter.cpp
+    src/Cutout.cpp
+    src/PoseTimeline.cpp
     src/AudioMux.cpp
     src/Mp4Writer.cpp
     src/PoseOverlay.cpp
@@ -165,16 +179,50 @@ target_link_libraries(VideoExporterTests PRIVATE SFML::Graphics ${OpenCV_LIBS} P
 copy_runtime_dlls(VideoExporterTests)
 add_test(NAME VideoExporterTests COMMAND VideoExporterTests)
 
+# The web server's renderer: same job as VideoExporter, but no SFML, OpenGL or display.
+add_executable(HeadlessExporterTests
+    tests/HeadlessExporterTests.cpp
+    src/headless/HeadlessExporter.cpp
+    src/headless/HeadlessRender.cpp
+    src/Cutout.cpp
+    src/PoseTimeline.cpp
+    src/DancerCamera.cpp
+    src/CutoutExporter.cpp
+    src/AudioMux.cpp
+    src/Mp4Writer.cpp
+    src/MaskDepth.cpp
+    src/BlazePoseMath.cpp
+    src/BeatTimeline.cpp
+)
+target_include_directories(HeadlessExporterTests PRIVATE src)
+target_compile_definitions(HeadlessExporterTests PRIVATE DANCE_APP_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets")
+target_link_libraries(HeadlessExporterTests PRIVATE ${OpenCV_LIBS} PkgConfig::FFMPEG)
+copy_runtime_dlls(HeadlessExporterTests)
+add_test(NAME HeadlessExporterTests COMMAND HeadlessExporterTests)
+
 # Decodes the sample video's audio track (needs no audio device).
 add_executable(VideoAudioTests
     tests/VideoAudioTests.cpp
     src/VideoAudio.cpp
+    src/AudioDecode.cpp
 )
 target_include_directories(VideoAudioTests PRIVATE src)
 target_compile_definitions(VideoAudioTests PRIVATE DANCE_APP_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets")
 target_link_libraries(VideoAudioTests PRIVATE SFML::Audio ${OpenCV_LIBS} PkgConfig::FFMPEG)
 copy_runtime_dlls(VideoAudioTests)
 add_test(NAME VideoAudioTests COMMAND VideoAudioTests)
+
+# BPM detection on click tracks, and on the sample video's music when it's there.
+add_executable(BpmDetectorTests
+    tests/BpmDetectorTests.cpp
+    src/BpmDetector.cpp
+    src/AudioDecode.cpp
+)
+target_include_directories(BpmDetectorTests PRIVATE src)
+target_compile_definitions(BpmDetectorTests PRIVATE DANCE_APP_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets")
+target_link_libraries(BpmDetectorTests PRIVATE PkgConfig::FFMPEG)
+copy_runtime_dlls(BpmDetectorTests)
+add_test(NAME BpmDetectorTests COMMAND BpmDetectorTests)
 
 # Runs the real models on the sample video; reports "skipped" if either is missing.
 add_executable(PoseEstimatorTests

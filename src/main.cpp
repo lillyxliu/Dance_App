@@ -1,10 +1,14 @@
 #include "AppPaths.hpp"
 #include "BeatTimeline.hpp"
+#include "BpmDetector.hpp"
+#include "Cutout.hpp"
+#include "CutoutExporter.hpp"
 #include "DancerCamera.hpp"
 #include "FileDialog.hpp"
 #include "PoseCache.hpp"
 #include "PoseExtractor.hpp"
 #include "PoseOverlay.hpp"
+#include "PoseTimeline.hpp"
 #include "ScreenRecorder.hpp"
 #include "TimeFormat.hpp"
 #include "TimelineWidget.hpp"
@@ -13,13 +17,20 @@
 #include "VideoPlayer.hpp"
 
 #include <SFML/Graphics.hpp>
+#include <opencv2/imgproc.hpp>
 #include <imgui-SFML.h>
 #include <imgui.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 namespace
@@ -198,6 +209,183 @@ private:
     sf::Clock clock_;
     std::vector<float> taps_;
 };
+
+// Works out a video's BPM and first beat from its music, in the background (decoding the whole audio
+// track takes a moment).
+class BpmDetection
+{
+public:
+    ~BpmDetection() { cancel(); }
+
+    void start(const std::string& path)
+    {
+        cancel();
+        running_ = true;
+        worker_ = std::jthread([this, path](std::stop_token stop) {
+            DecodedAudio audio;
+            std::optional<BpmEstimate> estimate;
+            std::string message;
+            if (!decodeAudio(path, audio, stop))
+                message = "Could not read the video's audio";
+            else if (audio.samples.empty())
+                message = "This video has no audio to find the beat in";
+            else if (!(estimate = detectBpm(audio)))
+                message = "No steady beat found in the audio";
+            if (stop.stop_requested())
+                return;
+            {
+                std::lock_guard lock(mutex_);
+                result_ = estimate;
+                message_ = std::move(message);
+                finished_ = true;
+            }
+            running_ = false;
+        });
+    }
+
+    void cancel()
+    {
+        if (worker_.joinable())
+        {
+            worker_.request_stop();
+            worker_.join();
+        }
+        running_ = false;
+        std::lock_guard lock(mutex_);
+        finished_ = false;
+    }
+
+    bool isRunning() const { return running_; }
+
+    // Once per finished detection: true, with the estimate (or, if there's none, why in `message`).
+    bool takeResult(std::optional<BpmEstimate>& estimate, std::string& message)
+    {
+        std::lock_guard lock(mutex_);
+        if (!finished_)
+            return false;
+        finished_ = false;
+        estimate = result_;
+        message = message_;
+        return true;
+    }
+
+private:
+    std::atomic<bool> running_{false};
+    std::mutex mutex_; // guards the result
+    bool finished_ = false;
+    std::optional<BpmEstimate> result_;
+    std::string message_;
+    std::jthread worker_; // declared last so it stops and joins before the rest is destroyed
+};
+
+// The pose lane in the live view: PoseTimeline's layout, painted with SFML (the exports paint the same
+// layout with OpenCV). Silhouettes only, so it needs no video frames and stays instant.
+class LiveLane
+{
+public:
+    // Rebuilds the lane's pictures when the poses, the keyframes or the lane's rate have changed.
+    void refresh(const BeatTimeline& beats, const PoseCache& poses, double fps, int frameCount, cv::Size frameSize,
+                 int stride)
+    {
+        const auto key = std::make_tuple(poses.revision(), beats.revision(), stride, frameSize.width, frameSize.height);
+        if (key == key_)
+            return;
+        key_ = key;
+        lane_ = PoseTimeline::build(beats, poses, fps, frameCount, frameSize, stride, false);
+        textures_.clear();
+        textures_.resize(lane_.size());
+        for (std::size_t i = 0; i < lane_.size(); ++i)
+        {
+            const cv::Mat& bgra = lane_.pictogram(i).image.bgra;
+            cv::Mat rgba;
+            cv::cvtColor(bgra, rgba, cv::COLOR_BGRA2RGBA);
+            if (textures_[i].resize({static_cast<unsigned>(rgba.cols), static_cast<unsigned>(rgba.rows)}))
+            {
+                textures_[i].update(rgba.data);
+                textures_[i].setSmooth(true);
+            }
+        }
+    }
+
+    // Paints the lane in the bottom-right corner of `area` (window coordinates) at `now` seconds.
+    void draw(sf::RenderTarget& target, sf::FloatRect area, double now) const
+    {
+        const PoseTimeline::Layout l = lane_.layout({static_cast<int>(area.size.x), static_cast<int>(area.size.y)}, now);
+        if (l.ring == 0)
+            return;
+        const sf::Vector2f origin = area.position + sf::Vector2f(static_cast<float>(l.lane.x), static_cast<float>(l.lane.y));
+        const auto at = [&](float x, float y) { return origin + sf::Vector2f(x, y); };
+        const float h = static_cast<float>(l.lane.height);
+        const sf::Color accent(236, 60, 156);
+
+        sf::RectangleShape bar({static_cast<float>(l.lane.width), h});
+        bar.setPosition(origin);
+        bar.setFillColor(sf::Color(22, 16, 28, 158));
+        target.draw(bar);
+
+        const sf::Vector2f ring(static_cast<float>(l.target.x), static_cast<float>(l.target.y));
+        sf::RectangleShape track({static_cast<float>(l.lane.width) - h * 0.25f - ring.x, 1.f});
+        track.setPosition(at(ring.x, ring.y));
+        track.setFillColor(sf::Color(120, 110, 120));
+        target.draw(track);
+        const float tick = std::max(3.f, h * 0.07f);
+        for (const int x : l.ticks)
+        {
+            sf::RectangleShape t({2.f, 2.f * tick});
+            t.setPosition(at(static_cast<float>(x) - 1.f, ring.y - tick));
+            t.setFillColor(sf::Color(170, 160, 170));
+            target.draw(t);
+        }
+
+        if (l.glow > 0.0)
+        {
+            const float r = static_cast<float>(l.ring) + h * 0.06f;
+            sf::CircleShape lit(r);
+            lit.setOrigin({r, r});
+            lit.setPosition(at(ring.x, ring.y));
+            lit.setFillColor(sf::Color(accent.r, accent.g, accent.b, static_cast<std::uint8_t>(140 * l.glow)));
+            target.draw(lit);
+        }
+        sf::CircleShape circle(static_cast<float>(l.ring));
+        circle.setOrigin({static_cast<float>(l.ring), static_cast<float>(l.ring)});
+        circle.setPosition(at(ring.x, ring.y));
+        circle.setFillColor(sf::Color::Transparent);
+        circle.setOutlineThickness(-(2.f + 3.f * static_cast<float>(l.glow)));
+        circle.setOutlineColor(l.glow > 0.0 ? accent : sf::Color::White);
+        target.draw(circle);
+
+        // The poses, kept inside the lane.
+        PaneClip clip(target, {origin, {static_cast<float>(l.lane.width), h}});
+        for (const PoseTimeline::Layout::Item& item : l.items)
+        {
+            const sf::Texture& texture = textures_[item.pictogram];
+            if (texture.getSize().x == 0)
+                continue;
+            sf::Sprite sprite(texture);
+            sprite.setPosition(at(static_cast<float>(item.rect.x), static_cast<float>(item.rect.y)));
+            sprite.setScale({static_cast<float>(item.rect.width) / texture.getSize().x,
+                             static_cast<float>(item.rect.height) / texture.getSize().y});
+            sprite.setColor(sf::Color(255, 255, 255, static_cast<std::uint8_t>(255 * item.opacity)));
+            target.draw(sprite);
+        }
+    }
+
+private:
+    PoseTimeline lane_;
+    std::vector<sf::Texture> textures_;
+    std::tuple<unsigned, unsigned, int, int, int> key_{~0u, ~0u, 0, 0, 0};
+};
+
+// A UTF-8 path as a filesystem path, and back.
+std::filesystem::path toPath(const std::string& utf8)
+{
+    return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
+}
+std::string toUtf8(const std::filesystem::path& path)
+{
+    const std::u8string s = path.u8string();
+    return {s.begin(), s.end()};
+}
 }
 
 int main(int argc, char* argv[])
@@ -227,17 +415,31 @@ int main(int argc, char* argv[])
     // skeleton and mask are showSkeleton and showMask.
     bool mainVideo = true;
     bool reframeMain = false;
+    bool showLane = false;   // the Just Dance-style pose lane over the video (and in exports)
+    int laneStride = 2;      // the lane shows every Nth beat's pose
+    LiveLane liveLane;
     bool paneVideo = false;
     bool paneMask = true;
+    bool paneCutout = false; // the mask is drawn as the dancer's own pixels, cut out of the frame
     bool paneSkeleton = false;
     bool reframePane = false;
+    // Cutouts of the frames shown so far that have a mask, so a held keyframe's cutout can still be shown
+    // after the video has moved past its frame. Dropped whenever the poses change.
+    std::map<int, Cutout> cutoutCache;
+    unsigned cutoutCacheRevision = 0;
+    constexpr std::size_t kMaxCachedCutouts = 128;
+    CutoutOverlay splitCutoutOverlay;
+    CutoutExporter cutoutExporter;
     DancerCamera dancerCamera;
     bool trackDancer = false;
-    std::optional<TrackSeed> trackPick; // the dancer clicked on, if any
+    // The dancers clicked on, in frame order: each one is followed from its frame until the next pick.
+    std::vector<TrackSeed> trackSeeds;
     ScreenRecorder screenRecorder(static_cast<int>(kSplitGap));
     VideoExporter videoExporter(static_cast<int>(kSplitGap));
     float timelineHeight = kTimelineDefaultHeight;
     double bpmEdit = beats.bpm();
+    BpmDetection bpmDetection;
+    std::string bpmNote; // what the last BPM detection found
     std::string statusMessage;
     const std::string samplePath = std::string(DANCE_APP_ASSETS_DIR) + "/how-difficult-is-tiktack-illit-mirrored-kpop-illit-tiktak-ailris-ytmp4.savetube.vip.mp4";
     sf::Clock deltaClock;
@@ -245,11 +447,16 @@ int main(int argc, char* argv[])
     auto loadVideo = [&](const std::string& path) {
         screenRecorder.stop();
         videoExporter.cancel(); // it reads the old video and the poses about to be cleared
+        cutoutExporter.cancel();
+        bpmDetection.cancel();
+        bpmNote.clear();
         poseExtractor.reset();
         poses.clear();
-        trackPick.reset();
+        trackSeeds.clear();
+        cutoutCache.clear();
         maskOverlay.invalidate();
         splitMaskOverlay.invalidate();
+        splitCutoutOverlay.invalidate();
         videoAudio.clear();
         if (player.open(path))
         {
@@ -286,16 +493,26 @@ int main(int argc, char* argv[])
             player.seek(keyframes[target].time);
     };
 
-    // The frames following a dancer has to cover: first keyframe to last, and the frame clicked on if
-    // that's outside them.
+    // The frames following a dancer has to cover: first keyframe to last, and any frame a dancer was
+    // picked on that's outside them.
     auto trackingSpan = [&] {
         FrameSpan span = keyframeSpan(beats, player.fps(), player.frameCount());
-        if (trackPick)
+        for (const TrackSeed& seed : trackSeeds)
         {
-            span.first = span.empty() ? trackPick->frame : std::min(span.first, trackPick->frame);
-            span.last = span.empty() ? trackPick->frame : std::max(span.last, trackPick->frame);
+            span.first = span.empty() ? seed.frame : std::min(span.first, seed.frame);
+            span.last = span.empty() ? seed.frame : std::max(span.last, seed.frame);
         }
         return span;
+    };
+
+    // Forgets every pose (and what was drawn from them), e.g. when tracking has to start over.
+    auto clearPoses = [&] {
+        poseExtractor.reset();
+        poses.clear();
+        maskOverlay.invalidate();
+        splitMaskOverlay.invalidate();
+        splitCutoutOverlay.invalidate();
+        cutoutCache.clear();
     };
 
     // Find poses for every keyframe that doesn't have one yet (in the background); or, when following a
@@ -308,7 +525,7 @@ int main(int argc, char* argv[])
         {
             const FrameSpan span = trackingSpan();
             if (untrackedFrameCount(span, poses) > 0)
-                poseExtractor.startTracking(player.path(), span, trackPick,
+                poseExtractor.startTracking(player.path(), span, trackSeeds,
                                             keyframeFrames(beats, player.fps(), player.frameCount()));
             return;
         }
@@ -339,10 +556,67 @@ int main(int argc, char* argv[])
         if (auto path = saveVideoFileDialog(window.getNativeHandle(), fileStem(player.path()) + " - export.mp4",
                                             "Export Video As"))
         {
-            const VideoExporter::View view{showSkeleton, showMask, showSplit, holdSplitMask};
+            const VideoExporter::View view{showSkeleton, showMask, showSplit, holdSplitMask, paneCutout, showLane,
+                                           laneStride};
             videoExporter.start(player.path(), *path, view, beats); // a failure shows in the export row
         }
         deltaClock.restart();
+    };
+
+    // Saves the dancer cut out of every keyframe that has a pose with a mask, as transparent PNGs in a
+    // folder beside the video ("<video name> cutouts").
+    auto saveCutouts = [&] {
+        if (!player.isOpen() || poseExtractor.isRunning() || cutoutExporter.isRunning())
+            return;
+        std::vector<CutoutFrame> frames;
+        const auto& keyframes = beats.keyframes();
+        for (std::size_t i = 0; i < keyframes.size(); ++i)
+        {
+            const int frame = frameForTime(keyframes[i].time, player.fps(), player.frameCount());
+            const Pose* pose = poses.find(frame);
+            if (!pose || pose->mask.empty() || (!frames.empty() && frames.back().frame == frame))
+                continue;
+            char name[64];
+            std::snprintf(name, sizeof(name), "cutout %03d - count %d-%d", static_cast<int>(i) + 1,
+                          BeatTimeline::eightCount(keyframes[i].beat), BeatTimeline::countInEight(keyframes[i].beat));
+            frames.push_back({frame, *pose, name});
+        }
+        if (frames.empty())
+        {
+            statusMessage = "No keyframe has a pose yet: detect poses first, then save the cutouts.";
+            return;
+        }
+        statusMessage.clear();
+        const std::filesystem::path video = toPath(player.path());
+        cutoutExporter.start(player.path(), std::move(frames),
+                             video.parent_path() / (video.stem().u8string() + u8" cutouts"));
+    };
+
+    // Picks the dancer at `point` (normalized to the frame) to follow from the frame on screen. The first
+    // pick starts tracking over. A later one (say, after two dancers crossed and tracking jumped to the
+    // wrong one) only redoes the stretch from here to the next pick.
+    auto pickDancer = [&](cv::Point2f point) {
+        const int frame = player.currentFrame();
+        const bool startOver = trackSeeds.empty() || poseExtractor.isRunning() || frame < trackSeeds.front().frame;
+        std::erase_if(trackSeeds, [&](const TrackSeed& s) { return s.frame == frame; });
+        trackSeeds.push_back({frame, point});
+        std::sort(trackSeeds.begin(), trackSeeds.end(),
+                  [](const TrackSeed& a, const TrackSeed& b) { return a.frame < b.frame; });
+        if (startOver)
+        {
+            clearPoses();
+            detectPoses();
+            return;
+        }
+        const auto next = std::upper_bound(trackSeeds.begin(), trackSeeds.end(), frame,
+                                           [](int f, const TrackSeed& s) { return f < s.frame; });
+        const FrameSpan stretch{frame, next != trackSeeds.end() ? next->frame - 1 : trackingSpan().last};
+        poses.erase(stretch);
+        maskOverlay.invalidate();
+        splitMaskOverlay.invalidate();
+        splitCutoutOverlay.invalidate();
+        poseExtractor.startTracking(player.path(), stretch, trackSeeds,
+                                    keyframeFrames(beats, player.fps(), player.frameCount()));
     };
 
     if (argc > 1)
@@ -387,6 +661,13 @@ int main(int argc, char* argv[])
                 case sf::Keyboard::Key::P:
                     detectPoses();
                     break;
+                case sf::Keyboard::Key::L:
+                    showLane = !showLane;
+                    break;
+                case sf::Keyboard::Key::B:
+                    if (player.isOpen() && !bpmDetection.isRunning())
+                        bpmDetection.start(player.path());
+                    break;
                 case sf::Keyboard::Key::O:
                     showSkeleton = !showSkeleton;
                     break;
@@ -411,6 +692,29 @@ int main(int argc, char* argv[])
         videoAudio.update(player);
         poseExtractor.drainResults(poses);
         videoExporter.update(poses);
+        {
+            std::optional<BpmEstimate> estimate;
+            std::string message;
+            if (bpmDetection.takeResult(estimate, message))
+            {
+                if (estimate)
+                {
+                    bpmEdit = estimate->bpm; // applied to the grid by the BPM field below
+                    beats.setStartTime(estimate->firstBeat);
+                    char note[160];
+                    std::snprintf(note, sizeof(note), "Detected %.2f BPM, first beat at %.3f s%s", estimate->bpm,
+                                  estimate->firstBeat,
+                                  estimate->confidence < 0.2 ? " (the beat isn't clear: check it by ear)" : "");
+                    bpmNote = note;
+                    statusMessage.clear();
+                }
+                else
+                {
+                    bpmNote = message;
+                    statusMessage = message;
+                }
+            }
+        }
 
         const sf::Vector2f windowSize(window.getSize());
         // The controls fill the bottom of the window, as tall as the timeline needs; the video gets the rest.
@@ -530,6 +834,15 @@ int main(int argc, char* argv[])
             }
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Tap along to the music (or press T) to estimate the BPM");
+            ImGui::SameLine();
+            ImGui::BeginDisabled(bpmDetection.isRunning());
+            if (ImGui::Button(bpmDetection.isRunning() ? "Detecting...###detectbpm" : "Detect BPM (B)###detectbpm"))
+                bpmDetection.start(player.path());
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Work out the BPM and the first beat from the music, and set the beat grid to them.\n"
+                                  "It may pick half or double the tempo you dance to: use x2 or /2 if so.%s%s",
+                                  bpmNote.empty() ? "" : "\n\nLast result: ", bpmNote.c_str());
 
             ImGui::SameLine(0.f, 24.f);
             const double frameSeconds = 1.0 / player.fps();
@@ -579,7 +892,38 @@ int main(int argc, char* argv[])
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Follow one dancer through every frame (so they're followed as they move, and in a\n"
                                   "group). Click a dancer in the video to pick who; otherwise the first person found.\n"
-                                  "Detecting poses takes longer.");
+                                  "Detecting poses takes longer.\n\n"
+                                  "If tracking jumps to someone else (say, when two dancers cross), go to a keyframe\n"
+                                  "after that (Left/Right arrows) and click the right dancer: tracking restarts there\n"
+                                  "with them, up to your next pick. Earlier frames are kept.");
+            if (trackDancer && !trackSeeds.empty())
+            {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%d pick%s", static_cast<int>(trackSeeds.size()), trackSeeds.size() == 1 ? "" : "s");
+                const bool pickHere = std::any_of(trackSeeds.begin(), trackSeeds.end(), [&](const TrackSeed& s) {
+                    return s.frame == player.currentFrame();
+                });
+                ImGui::BeginDisabled(videoExporter.isRunning());
+                if (pickHere)
+                {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Remove pick here"))
+                    {
+                        std::erase_if(trackSeeds, [&](const TrackSeed& s) { return s.frame == player.currentFrame(); });
+                        clearPoses(); // the stretch it started now belongs to the pick before it: redo it all
+                        detectPoses();
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Clear picks"))
+                {
+                    trackSeeds.clear();
+                    clearPoses();
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("Forget every dancer picked, and the tracking done so far");
+            }
             ImGui::SameLine();
             if (poseExtractor.isRunning())
             {
@@ -641,6 +985,22 @@ int main(int argc, char* argv[])
             ImGui::Checkbox("Reframe##main", &reframeMain);
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("%s", reframeTip);
+            ImGui::SameLine();
+            ImGui::Checkbox("Pose lane (L)", &showLane);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Like Just Dance: the coming poses slide along a lane in the bottom-right corner and\n"
+                                  "reach the ring on their beat. Exports include it. Right-click a keyframe on the\n"
+                                  "timeline to leave its pose off the lane.");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(118.f);
+            const char* strides[] = {"Every beat", "Every 2nd beat", "Every 4th beat"};
+            int strideIndex = laneStride == 1 ? 0 : laneStride == 2 ? 1 : 2;
+            ImGui::BeginDisabled(!showLane);
+            if (ImGui::Combo("##lanestride", &strideIndex, strides, 3))
+                laneStride = strideIndex == 0 ? 1 : strideIndex == 1 ? 2 : 4;
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("How many poses the lane shows: fewer means they're spread out and move more slowly");
             ImGui::SameLine(0.f, 28.f);
             ImGui::BeginDisabled(!showSplit);
             ImGui::TextUnformatted("Split pane:");
@@ -648,6 +1008,13 @@ int main(int argc, char* argv[])
             ImGui::Checkbox("Video##pane", &paneVideo);
             ImGui::SameLine();
             ImGui::Checkbox("Mask##pane", &paneMask);
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!paneMask);
+            ImGui::Checkbox("Cutout##pane", &paneCutout);
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Show the dancer's own pixels, cut out of the frame with the mask, instead of the\n"
+                                  "colored mask. Exports use it too.");
             ImGui::SameLine();
             ImGui::Checkbox("Skeleton##pane", &paneSkeleton);
             ImGui::SameLine();
@@ -695,6 +1062,43 @@ int main(int argc, char* argv[])
                     ImGui::TextColored({1.f, 0.4f, 0.4f, 1.f}, "%s", videoExporter.error().c_str());
                 else if (poseExtractor.isRunning())
                     ImGui::TextDisabled("Wait for pose detection to finish");
+            }
+
+            // Dancer cutouts of the keyframes, as transparent PNG files.
+            ImGui::SameLine(0.f, 28.f);
+            if (cutoutExporter.isRunning())
+            {
+                const int done = cutoutExporter.done(), total = cutoutExporter.total();
+                char progress[48];
+                std::snprintf(progress, sizeof(progress), "Saving cutouts %d / %d", done, total);
+                ImGui::ProgressBar(total > 0 ? static_cast<float>(done) / total : 0.f, {220.f, 0.f}, progress);
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel##cutouts"))
+                    cutoutExporter.cancel();
+            }
+            else
+            {
+                ImGui::BeginDisabled(poseExtractor.isRunning());
+                if (ImGui::Button("Save keyframe cutouts"))
+                    saveCutouts();
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("Cut the dancer out of every keyframe that has a pose (their own pixels, with the\n"
+                                      "background see-through) and save each as a PNG in a \"cutouts\" folder beside\n"
+                                      "the video.");
+                const std::string cutoutError = cutoutExporter.error();
+                if (!cutoutError.empty())
+                {
+                    ImGui::SameLine();
+                    ImGui::TextColored({1.f, 0.4f, 0.4f, 1.f}, "%s", cutoutError.c_str());
+                }
+                else if (cutoutExporter.written() > 0)
+                {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%d cutouts saved", cutoutExporter.written());
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("%s", toUtf8(cutoutExporter.folder()).c_str());
+                }
             }
 
             // Row 6: timeline
@@ -758,24 +1162,37 @@ int main(int argc, char* argv[])
             // Where the frame is drawn in the main view (zoomed in on the dancer when reframed).
             const sf::FloatRect video = shownRect(player, poses, dancerCamera, leftPane, reframeMain, currentFrame);
 
-            // Clicking a dancer picks who to follow. Their poses so far were of someone else, so start over.
+            // Clicking a dancer picks who to follow from this frame on.
             if (trackDancer && !ImGui::GetIO().WantCaptureMouse && !videoExporter.isRunning() &&
                 ImGui::IsMouseClicked(ImGuiMouseButton_Left))
             {
                 const ImVec2 mouse = ImGui::GetIO().MousePos;
                 if (leftPane.contains({mouse.x, mouse.y}) && video.contains({mouse.x, mouse.y}))
-                {
-                    trackPick = TrackSeed{player.currentFrame(),
-                                          {(mouse.x - video.position.x) / video.size.x,
-                                           (mouse.y - video.position.y) / video.size.y}};
-                    poseExtractor.reset();
-                    poses.clear();
-                    maskOverlay.invalidate();
-                    splitMaskOverlay.invalidate();
-                    detectPoses();
-                }
+                    pickDancer({(mouse.x - video.position.x) / video.size.x, (mouse.y - video.position.y) / video.size.y});
             }
             const Pose* pose = poses.find(currentFrame);
+
+            // Cut the dancer out of this frame while it's on screen, for the split pane's cutout view.
+            if (poses.revision() != cutoutCacheRevision)
+            {
+                cutoutCache.clear();
+                splitCutoutOverlay.invalidate();
+                cutoutCacheRevision = poses.revision();
+            }
+            if (showSplit && paneCutout && pose && !pose->mask.empty() && !cutoutCache.contains(currentFrame))
+            {
+                if (auto cutout = makeCutout(player.frameBgr(), *pose))
+                {
+                    cutoutCache[currentFrame] = std::move(*cutout);
+                    if (cutoutCache.size() > kMaxCachedCutouts)
+                    {
+                        auto oldest = cutoutCache.begin(); // the earliest frame, unless that's this one
+                        if (oldest->first == currentFrame)
+                            ++oldest;
+                        cutoutCache.erase(oldest);
+                    }
+                }
+            }
             {
                 PaneClip clip(window, leftPane);
                 if (reframeMain || !mainVideo)
@@ -812,15 +1229,35 @@ int main(int argc, char* argv[])
                     fillBlack(window, rightPane);
                     if (paneVideo)
                         drawVideo(window, player, paneShot);
-                    if (paneMask && maskPose)
+                    if (paneMask && maskPose && paneCutout)
+                    {
+                        // Cut out when its frame was on screen; a held keyframe skipped over by a seek isn't yet.
+                        if (const auto it = cutoutCache.find(maskFrame); it != cutoutCache.end())
+                        {
+                            splitCutoutOverlay.draw(window, it->second, maskFrame, maskShot);
+                            maskDrawn = true;
+                        }
+                    }
+                    else if (paneMask && maskPose)
                         maskDrawn = splitMaskOverlay.draw(window, *maskPose, maskFrame, maskShot,
                                                           paneVideo ? MaskOverlay::kTintOpacity : 1.f);
                     if (paneSkeleton && pose)
                         drawSkeleton(window, *pose, paneShot);
                 }
                 if (paneMask && !maskDrawn)
-                    drawPaneHint(rightPane, holdSplitMask ? "No mask for this keyframe yet" : "No mask on this frame");
+                    drawPaneHint(rightPane, paneCutout && maskPose && !maskPose->mask.empty()
+                                                ? "Play through this keyframe to cut the dancer out"
+                                            : holdSplitMask ? "No mask for this keyframe yet"
+                                                            : "No mask on this frame");
                 panes.push_back(recordWholePanes ? rightPane : videoRect(player, rightPane));
+            }
+            // The pose lane, over the video in the main view (recordings include it).
+            if (showLane)
+            {
+                liveLane.refresh(beats, poses, player.fps(), player.frameCount(),
+                                 {static_cast<int>(player.frameSize().x), static_cast<int>(player.frameSize().y)}, laneStride);
+                if (const auto area = video.findIntersection(leftPane))
+                    liveLane.draw(window, *area, displayedFrameTime());
             }
             // Before ImGui renders, so the recording only has the panes (no UI, hints or flash).
             if (!screenRecorder.capture(window, panes, player))
@@ -828,6 +1265,23 @@ int main(int argc, char* argv[])
             keyframeFlash.update(player, beats, dt.asSeconds());
             if (showKeyframeFlash)
                 keyframeFlash.draw(ImGui::GetBackgroundDrawList(), reframeMain ? leftPane : video, leftPane);
+
+            // Mark where a dancer was picked on this frame (drawn after the recording's capture, so it isn't
+            // recorded).
+            if (trackDancer)
+            {
+                for (const TrackSeed& seed : trackSeeds)
+                {
+                    if (seed.frame != currentFrame)
+                        continue;
+                    const ImVec2 at(video.position.x + seed.point.x * video.size.x,
+                                    video.position.y + seed.point.y * video.size.y);
+                    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+                    dl->AddCircle(at, 14.f, IM_COL32(0, 0, 0, 160), 0, 5.f);
+                    dl->AddCircle(at, 14.f, IM_COL32(255, 220, 80, 255), 0, 2.5f);
+                    dl->AddText({at.x + 18.f, at.y - 8.f}, IM_COL32(255, 220, 80, 255), "picked");
+                }
+            }
         }
         ImGui::SFML::Render(window);
         window.display();

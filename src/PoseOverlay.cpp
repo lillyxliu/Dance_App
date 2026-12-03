@@ -140,3 +140,28 @@ bool drawMaskOnBlack(sf::RenderTarget& target, MaskOverlay& overlay, const Pose*
 
     return pose && overlay.draw(target, *pose, frame, rect, 1.f);
 }
+
+void CutoutOverlay::draw(sf::RenderTarget& target, const Cutout& cutout, int key, sf::FloatRect videoRect)
+{
+    if (cutout.bgra.empty())
+        return;
+    const sf::Vector2u size(static_cast<unsigned>(cutout.bgra.cols), static_cast<unsigned>(cutout.bgra.rows));
+    if (key != key_ || texture_.getSize() != size)
+    {
+        cv::Mat rgba;
+        cv::cvtColor(cutout.bgra, rgba, cv::COLOR_BGRA2RGBA);
+        if (texture_.getSize() != size && !texture_.resize(size))
+            return;
+        texture_.update(rgba.data);
+        texture_.setSmooth(true);
+        key_ = key;
+    }
+
+    const sf::Vector2f position = videoRect.position + sf::Vector2f(cutout.rect.x * videoRect.size.x,
+                                                                    cutout.rect.y * videoRect.size.y);
+    const sf::Vector2f shown(cutout.rect.width * videoRect.size.x, cutout.rect.height * videoRect.size.y);
+    sf::Sprite sprite(texture_);
+    sprite.setPosition(position);
+    sprite.setScale({shown.x / size.x, shown.y / size.y});
+    target.draw(sprite);
+}

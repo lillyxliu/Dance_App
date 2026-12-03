@@ -36,7 +36,7 @@ void PoseExtractor::start(const std::string& videoPath, std::vector<int> frames)
     });
 }
 
-void PoseExtractor::startTracking(const std::string& videoPath, FrameSpan span, std::optional<TrackSeed> seed,
+void PoseExtractor::startTracking(const std::string& videoPath, FrameSpan span, std::vector<TrackSeed> seeds,
                                   std::vector<int> keyframes)
 {
     cancel();
@@ -47,8 +47,10 @@ void PoseExtractor::startTracking(const std::string& videoPath, FrameSpan span, 
     done_ = 0;
     total_ = span.size();
     running_ = true;
-    worker_ = std::jthread([this, videoPath, span, seed, keyframes = std::move(keyframes)](std::stop_token stop) mutable {
-        runTracking(stop, std::move(videoPath), span, seed, std::move(keyframes));
+    std::sort(seeds.begin(), seeds.end(), [](const TrackSeed& a, const TrackSeed& b) { return a.frame < b.frame; });
+    worker_ = std::jthread([this, videoPath, span, seeds = std::move(seeds),
+                            keyframes = std::move(keyframes)](std::stop_token stop) mutable {
+        runTracking(stop, std::move(videoPath), span, std::move(seeds), std::move(keyframes));
     });
 }
 
@@ -107,7 +109,7 @@ bool PoseExtractor::prepare(const std::string& videoPath, cv::VideoCapture& capt
 }
 
 void PoseExtractor::runTracking(std::stop_token stop, std::string videoPath, FrameSpan span,
-                                std::optional<TrackSeed> seed, std::vector<int> keyframes)
+                                std::vector<TrackSeed> seeds, std::vector<int> keyframes)
 {
     try
     {
@@ -129,16 +131,37 @@ void PoseExtractor::runTracking(std::stop_token stop, std::string videoPath, Fra
             ++done_;
         };
 
-        // Forward from the seed (or the start of the span) to its end.
-        const int anchor = seed ? std::clamp(seed->frame, span.first, span.last) : span.first;
+        // The seeds inside the span, in frame order, and the one in charge where the span starts when that
+        // frame isn't a seed itself (the last seed before it).
+        std::vector<TrackSeed> inSpan;
+        std::optional<TrackSeed> before;
+        for (const TrackSeed& s : seeds)
+        {
+            if (s.frame >= span.first && s.frame <= span.last)
+                inSpan.push_back(s);
+            else if (s.frame < span.first)
+                before = s; // seeds are sorted, so this ends as the latest one
+        }
+
+        // Forward: from the first seed, or from the start of the span when a seed before it is in charge
+        // (or there are none), to the end. Each seed starts over with the person picked there.
+        const bool backwardPart = !inSpan.empty() && inSpan.front().frame > span.first && !before;
+        const int anchor = backwardPart ? inSpan.front().frame : span.first;
         TrackState forward;
-        if (seed)
-            forward.pick = seed->point;
+        if (!backwardPart && before)
+            forward.pick = before->point;
+        std::size_t nextSeed = 0;
         Pose anchorPose;
         cv::Mat frame;
         capture.set(cv::CAP_PROP_POS_FRAMES, anchor);
         for (int f = anchor; f <= span.last && !stop.stop_requested(); ++f)
         {
+            if (nextSeed < inSpan.size() && inSpan[nextSeed].frame == f)
+            {
+                forward = TrackState{};
+                forward.pick = inSpan[nextSeed].point;
+                ++nextSeed;
+            }
             if (!capture.read(frame))
                 break; // the stream ended earlier than the reported frame count
             Pose pose = estimator_.track(frame, forward);
@@ -146,15 +169,20 @@ void PoseExtractor::runTracking(std::stop_token stop, std::string videoPath, Fra
                 anchorPose = pose;
             emit(f, std::move(pose));
         }
+        if (!backwardPart)
+        {
+            running_ = false;
+            return;
+        }
 
-        // Then back from the seed to the start. Frames can only be decoded forward, so this goes through
-        // the video a short chunk at a time, last frame of the chunk first.
+        // Then back from the first seed to the start of the span. Frames can only be decoded forward, so
+        // this goes through the video a short chunk at a time, last frame of the chunk first.
         constexpr int kChunkFrames = 16;
         TrackState backward;
         if (anchorPose.detected)
             backward.last = anchorPose;
-        else if (seed)
-            backward.pick = seed->point;
+        else
+            backward.pick = inSpan.front().point;
         std::vector<cv::Mat> chunk;
         for (int end = anchor - 1; end >= span.first && !stop.stop_requested();)
         {

@@ -224,6 +224,9 @@ void drawTimeline(VideoPlayer& player, BeatTimeline& beats, const PoseCache& pos
             color = kMarkerCurrent;
         const bool highlighted = i == hoveredKeyframe || i == view.dragKeyframe;
         drawDiamond(dl, {x, markerY}, highlighted ? markerRadius + 2.f * scale : markerRadius, color);
+        if (!k.onLane) // hidden from the pose lane: struck through
+            dl->AddLine({x - markerRadius, markerY + markerRadius}, {x + markerRadius, markerY - markerRadius},
+                        IM_COL32(20, 20, 24, 255), 2.f * scale);
 
         // Pose status above the marker: green = found, red = no dancer found, none = not run yet.
         if (const Pose* pose = poses.find(frameForTime(k.time, fps, player.frameCount())))
@@ -256,6 +259,8 @@ void drawTimeline(VideoPlayer& player, BeatTimeline& beats, const PoseCache& pos
         ImGui::Text("%s", formatTime(k.time, true).c_str());
         if (k.moved)
             ImGui::TextColored({1.f, 0.65f, 0.25f, 1.f}, "Moved off the BPM grid");
+        if (!k.onLane)
+            ImGui::TextDisabled("Hidden from the pose lane");
         if (const Pose* pose = poses.find(frameForTime(k.time, fps, player.frameCount())); !pose)
             ImGui::TextDisabled("Pose: not detected yet");
         else if (pose->detected)
@@ -281,6 +286,9 @@ void drawTimeline(VideoPlayer& player, BeatTimeline& beats, const PoseCache& pos
                 beats.resetKeyframe(i);
             if (ImGui::MenuItem("Make this the start beat", nullptr, false, i > 0))
                 beats.makeStartBeat(i);
+            ImGui::Separator();
+            if (ImGui::MenuItem("Show on pose lane", nullptr, k.onLane))
+                beats.setOnLane(i, !k.onLane);
         }
         ImGui::EndPopup();
     }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Cutout.hpp"
 #include "Pose.hpp"
 
 #include <SFML/Graphics.hpp>
@@ -30,3 +31,17 @@ private:
 // The split view's mask pane: `rect` filled with black, with the mask drawn solid on it when `pose`
 // has one. Returns false when there is no mask (the pane is still cleared to black).
 bool drawMaskOnBlack(sf::RenderTarget& target, MaskOverlay& overlay, const Pose* pose, int frame, sf::FloatRect rect);
+
+// Draws a dancer cutout (their own pixels, see Cutout.hpp) where it was in its frame, with that frame
+// shown at `videoRect`.
+class CutoutOverlay
+{
+public:
+    // `key` identifies the cutout (its frame): the texture is only rebuilt when it changes.
+    void draw(sf::RenderTarget& target, const Cutout& cutout, int key, sf::FloatRect videoRect);
+    void invalidate() { key_ = -1; }
+
+private:
+    int key_ = -1;
+    sf::Texture texture_;
+};

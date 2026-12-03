@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ChoreoExport</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css?v=9">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div>
+        <div class="brand-name">ChoreoExport</div>
+      </div>
+    </div>
+    <button id="settings-button" class="icon-button" type="button" aria-haspopup="dialog" aria-label="Settings">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" />
+        <path d="M19.4 13a7.6 7.6 0 0 0 0-2l2-1.5-2-3.4-2.3.9a7.5 7.5 0 0 0-1.7-1L15 3.5h-4l-.4 2.5a7.5 7.5 0 0 0-1.7 1l-2.3-.9-2 3.4 2 1.5a7.6 7.6 0 0 0 0 2l-2 1.5 2 3.4 2.3-.9a7.5 7.5 0 0 0 1.7 1l.4 2.5h4l.4-2.5a7.5 7.5 0 0 0 1.7-1l2.3.9 2-3.4Z" />
+      </svg>
+      <span class="button-label">Settings</span>
+    </button>
+  </header>
+
+  <main class="layout">
+    <form id="job-form" class="steps" novalidate>
+      <!-- What the app is for -->
+      <section class="card intro-card">
+        <p>Choreo Export is a tool for dancers to upload footage of dance choreography, and transform it into a resource to help learn the poses of a dance.</p>
+      </section>
+
+      <!-- 1. Video -->
+      <section class="card">
+        <h2 class="card-title"><span class="step-no">1</span> Video</h2>
+        <label id="dropzone" class="dropzone" for="video">
+          <input id="video" type="file" accept="video/*">
+          <svg class="drop-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 16V4m0 0-4.5 4.5M12 4l4.5 4.5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" />
+          </svg>
+          <span class="drop-main" id="file-name">Drop a dance video here, or <u>browse</u></span>
+          <span class="drop-sub" id="file-meta">MP4 or MOV</span>
+          <span id="upload-chip" class="chip" hidden></span>
+        </label>
+      </section>
+
+      <!-- 2. Beat -->
+      <section class="card">
+        <h2 class="card-title"><span class="step-no">2</span> Beat</h2>
+        <div class="field-row">
+          <div class="field">
+            <label for="bpm">BPM</label>
+            <input id="bpm" type="number" min="20" max="400" step="0.01" value="120" inputmode="decimal">
+          </div>
+          <div class="field">
+            <label for="start-time">First beat (s)</label>
+            <input id="start-time" type="number" min="0" step="0.001" value="0" inputmode="decimal">
+          </div>
+        </div>
+        <div class="field poses-per-beat">
+          <span class="sub-label" id="density-label">Poses per beat</span>
+          <div class="stepper" role="group" aria-labelledby="density-label">
+            <button id="bpm-half" class="mini" type="button" title="Halve the BPM: a pose every other beat">Fewer</button>
+            <output id="density" class="stepper-value" aria-live="polite">1 pose per beat</output>
+            <button id="bpm-double" class="mini" type="button" title="Double the BPM: a pose on every half beat">More</button>
+          </div>
+        </div>
+        <p id="bpm-hint" class="callout" role="status" hidden></p>
+      </section>
+
+      <!-- 3. Overlays & extras -->
+      <section class="card">
+        <h2 class="card-title"><span class="step-no">3</span> Overlays &amp; extras</h2>
+        <div class="toggles">
+          <span class="sub-label" id="layout-label">Layout</span>
+          <div class="segmented" role="radiogroup" aria-labelledby="layout-label">
+            <label><input type="radio" name="layout" id="layout-dancer" value="dancer"><span>Dancer</span></label>
+            <label><input type="radio" name="layout" id="layout-split" value="split" checked><span>Side by side</span></label>
+            <label><input type="radio" name="layout" id="layout-video" value="video"><span>Video</span></label>
+          </div>
+          <span class="sub-label" id="pane-label">Dancer shows as</span>
+          <div class="segmented" role="radiogroup" aria-labelledby="pane-label">
+            <label><input type="radio" name="pane-style" id="pane-mask" value="mask" checked><span>Colored mask</span></label>
+            <label><input type="radio" name="pane-style" id="pane-cutout" value="cutout"><span>Cutout</span></label>
+          </div>
+          <label class="toggle">
+            <input id="opt-hold" type="checkbox" checked>
+            <span class="switch"></span>
+            <span class="toggle-text"><strong>Hold each beat</strong><small>On split panel view, the pose cutout is held for the whole beat</small></span>
+          </label>
+          <label class="toggle">
+            <input id="opt-track" type="checkbox">
+            <span class="switch"></span>
+            <span class="toggle-text"><strong>Follow the dancer</strong><small>The camera tracks and zooms in on one dancer as they move: slower, but better results</small></span>
+          </label>
+          <label class="toggle">
+            <input id="opt-timeline" type="checkbox">
+            <span class="switch"></span>
+            <span class="toggle-text"><strong>Pose timeline</strong><small>Upcoming poses slide to the beat over the video</small></span>
+          </label>
+          <div id="lane-options" class="sub-options">
+            <span class="sub-label" id="lane-label">Poses on the lane</span>
+            <div class="segmented" role="radiogroup" aria-labelledby="lane-label">
+              <label><input type="radio" name="lane-every" id="lane-1" value="1"><span>Every beat</span></label>
+              <label><input type="radio" name="lane-every" id="lane-2" value="2" checked><span>Every 2nd</span></label>
+              <label><input type="radio" name="lane-every" id="lane-4" value="4"><span>Every 4th</span></label>
+            </div>
+          </div>
+
+          <details class="extras">
+            <summary>Extra options</summary>
+            <div class="extras-body">
+              <span class="sub-label">On the original video</span>
+              <label class="toggle">
+                <input id="opt-skeleton" type="checkbox">
+                <span class="switch"></span>
+                <span class="toggle-text"><strong>Skeleton</strong></span>
+              </label>
+              <label class="toggle">
+                <input id="opt-mask" type="checkbox">
+                <span class="switch"></span>
+                <span class="toggle-text"><strong>Mask tint</strong></span>
+              </label>
+              <p id="extras-note" class="help" hidden>Choose Side by side or Video to show the original video.</p>
+              <label class="toggle">
+                <input id="opt-cutouts" type="checkbox">
+                <span class="switch"></span>
+                <span class="toggle-text"><strong>Save dancer cutouts</strong><small>A transparent PNG of the dancer at every beat</small></span>
+              </label>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- 4. Output -->
+      <section class="card export-card">
+        <h2 class="card-title"><span class="step-no">4</span> Export</h2>
+        <div class="field">
+          <label for="filename">File name</label>
+          <div class="input-group suffix">
+            <input id="filename" type="text" placeholder="my-dance" maxlength="80" autocomplete="off">
+            <span class="suffix-text">.mp4</span>
+          </div>
+        </div>
+        <button id="start" class="primary" type="submit">Export MP4</button>
+        <p id="estimate" class="estimate" hidden></p>
+        <p id="error" class="error" role="alert" hidden></p>
+      </section>
+    </form>
+
+    <aside class="side">
+      <!-- Preview: a vector sketch of the chosen options on the sample clip, not a render -->
+      <section class="card preview-card">
+        <div class="card-head">
+          <h2 class="card-title">Example</h2>
+        </div>
+        <div class="preview-stage">
+          <svg id="preview-svg" role="img" aria-label="Example of the chosen options"></svg>
+        </div>
+        <div id="cutout-strip" class="cutout-strip" hidden></div>
+      </section>
+
+      <section id="progress-card" class="card" hidden>
+        <h2 class="card-title">Exporting</h2>
+        <ol id="stage-list" class="stage-list"></ol>
+        <progress id="progress" max="100" value="0"></progress>
+        <p id="status-text" class="status-text" role="status"></p>
+        <p id="eta" class="eta" aria-live="polite" hidden></p>
+      </section>
+
+      <section id="result-card" class="card" hidden>
+        <div class="card-head">
+          <h2 class="card-title">Your video</h2>
+          <span class="badge success">Ready</span>
+        </div>
+        <video id="result-video" controls playsinline></video>
+        <a id="download" class="primary button" download>Download MP4</a>
+        <div id="cutouts" hidden>
+          <div class="cutouts-head">
+            <h3>Dancer cutouts</h3>
+            <a id="download-all" class="ghost button small" download>Download all (ZIP)</a>
+          </div>
+          <div id="cutout-grid" class="cutout-grid"></div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <dialog id="settings-dialog" class="dialog" aria-labelledby="settings-title">
+    <form method="dialog" id="settings-form">
+      <h2 id="settings-title">Settings</h2>
+      <div class="field">
+        <label for="api-key">API key</label>
+        <input id="api-key" type="password" autocomplete="off" placeholder="Paste your key">
+        <small id="key-help" class="help">Kept in this browser only. It lets the server know the request is yours.</small>
+      </div>
+      <p id="settings-note" class="callout" hidden></p>
+      <div class="dialog-actions">
+        <button value="cancel" class="ghost" type="submit">Cancel</button>
+        <button value="save" id="settings-save" class="primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="preview-data.js?v=2"></script>
+  <script src="preview.js?v=6"></script>
+  <script src="app.js?v=6"></script>
+</body>
+</html>
